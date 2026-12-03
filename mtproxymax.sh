@@ -1578,7 +1578,7 @@ _publish_primary_telemt_config() (
     _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
     local candidate="$1" dest="$2" state="${CONFIG_DIR}/.web-import.json"
     if [ -e "$state" ] || [ -L "$state" ]; then
-        _telemt_web_config merge "$candidate" "$state" || return 1
+        _telemt_web_config merge "$candidate" "$state" "$dest" || return 1
     fi
     cat "$candidate" > "$dest" && chmod 644 "$dest"
 )
@@ -13564,6 +13564,7 @@ m:h=public
 u:l=admin
 u:s=admin
 u:k=admin
+w=superadmin
 t=admin
 t:w=admin
 t:u=admin
@@ -13739,6 +13740,9 @@ _cb_render_hub() {
     _kb_reset
     _kb_row "$(_cb_can u l && printf '👥 Users|u:l:0')" "$(_cb_can t && printf '📈 Traffic|t')"
     _kb_row "$(_cb_can y && printf '🖥 Server|y')"     "$(_cb_can k && printf '🧩 Templates|k')"
+    if [[ "${_CB_CHAT:-}" =~ ^[1-9][0-9]*$ ]] && _cb_can w; then
+        _kb_row '🌐 WEB Users|w:l:0'
+    fi
     _kb_row "$(_cb_can g && printf '🛠 Tools|g')"      "$(_cb_can s && printf '⚙️ Settings|s')"
     _kb_row "❓ Help|m:h"
     _cb_edit "$_msg" "$(_kb_json)"
@@ -14827,6 +14831,66 @@ _tg_button_bar() {
     _kb_json
 }
 
+_cb_render_web_users() {
+    local page="${1:-0}" listing index label status action last
+    local -a rows=()
+    [[ "$page" =~ ^(0|[1-9][0-9]{0,4})$ ]] || page=0
+    _kb_reset
+    if ! listing=$("${INSTALL_DIR}/mtproxymax" web users 2>/dev/null); then
+        _kb_row '🏠 Menu|m'
+        _cb_edit '⚠️ WEB users unavailable. Check the WEB import on the server.' "$(_kb_json)"
+        return
+    fi
+    if [ -z "$listing" ]; then
+        _kb_row '🏠 Menu|m'
+        _cb_edit '🌐 No independently managed WEB users.' "$(_kb_json)"
+        return
+    fi
+
+    mapfile -t rows <<< "$listing"
+    last=$(( (${#rows[@]} - 1) / 8 ))
+    [ "$page" -le "$last" ] || page="$last"
+    for (( index=page*8; index < ${#rows[@]} && index < (page+1)*8; index++ )); do
+        IFS='|' read -r label status <<< "${rows[index]}"
+        _cb_label_ok "$label" || continue
+        case "$status" in
+            enabled) action=disable ;;
+            disabled) action=enable ;;
+            *) continue ;;
+        esac
+        _kb_row "$label · $status|$(_cb_enc w "ask-$action" "$label" "$page")"
+    done
+    _kb_row "$( [ "$page" -gt 0 ] && printf '◀|w:l:%s' "$((page-1))" )" \
+            "$( [ "$page" -lt "$last" ] && printf '▶|w:l:%s' "$((page+1))" )"
+    _kb_row '🏠 Menu|m'
+    _cb_edit '🌐 *WEB Users* · configured access' "$(_kb_json)"
+}
+
+_cb_web_action() {
+    local action="$_CB_ACT" label="$_CB_TGT" page="${_CB_PAGE:-0}"
+    case "$action" in
+        l) _cb_render_web_users "${label:-0}" ;;
+        ask-enable|ask-disable)
+            _cb_label_ok "$label" || return 1
+            action="${action#ask-}"
+            _kb_reset
+            _kb_row "Confirm|$(_cb_enc w "$action" "$label" "$page")" "Cancel|w:l:$page"
+            _cb_edit "Confirm $action for WEB user $(_esc "$label")?" "$(_kb_json)"
+            ;;
+        enable|disable)
+            _cb_label_ok "$label" || return 1
+            if ! "${INSTALL_DIR}/mtproxymax" web "$action" "$label" >/dev/null 2>&1; then
+                _CB_TOAST="WEB access change failed. Check the server."
+                _CB_ALERT="true"
+                return 1
+            fi
+            _CB_TOAST="Access saved. Telemt reload requested."
+            _cb_render_web_users "$page"
+            ;;
+        *) _CB_TOAST="Unknown action"; return 1 ;;
+    esac
+}
+
 # ── Dispatch ────────────────────────────────────────────────────────────────
 _cb_dispatch() {
     local role cap need have
@@ -14867,6 +14931,14 @@ _cb_dispatch() {
 
     case "$_CB_NS" in
         n) : ;;   # page indicator: acknowledge, leave the message alone
+        w)
+            if ! [[ "$_CB_CHAT" =~ ^[1-9][0-9]*$ ]]; then
+                _CB_TOAST="Use the bot in a private chat."
+                _CB_ALERT="true"
+                return 1
+            fi
+            _cb_web_action || return 1
+            ;;
         m)
             if [ "$_CB_ACT" = "h" ]; then _cb_render_help; else _cb_render_hub; fi
             ;;
@@ -17323,6 +17395,8 @@ show_cli_help() {
     echo -e "    ${GREEN}status${NC}             Show proxy status"
     echo -e "    ${GREEN}web status${NC}         Inspect configured WEB listeners and profiles"
     echo -e "    ${GREEN}web import${NC} [--dry-run]  Adopt the existing WEB config on the primary instance"
+    echo -e "    ${GREEN}web users${NC}          List imported WEB users and configured access"
+    echo -e "    ${GREEN}web enable|disable${NC} <user>  Change imported WEB access"
     echo ""
     echo -e "  ${BOLD}Secret Management:${NC}"
     echo -e "    ${GREEN}secret add${NC} <label>      Add a new secret"
@@ -17851,7 +17925,13 @@ cli_main() {
                 status) show_web_status ;;
                 import) check_root; import_web_config import ;;
                 'import --dry-run') import_web_config preview ;;
-                *) log_error "Usage: mtproxymax web status | web import [--dry-run]"; return 1 ;;
+                users) list_web_users ;;
+                'enable '*|'disable '*)
+                    [ "$#" -eq 2 ] || { log_error "Usage: mtproxymax web $1 <user>"; return 1; }
+                    check_root
+                    change_web_access "$1" "$2"
+                    ;;
+                *) log_error "Usage: mtproxymax web status | import [--dry-run] | users | enable <user> | disable <user>"; return 1 ;;
             esac
             ;;
 
@@ -20418,16 +20498,29 @@ show_main_menu() {
 }
 
 show_web_menu() {
-    local choice
+    local choice user
     while true; do
         clear_screen
         draw_header "WEB PROXY"
         show_web_status || true
-        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [0] Back\n'
+        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] List WEB users\n  [4] Enable WEB access\n  [5] Disable WEB access\n  [0] Back\n'
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1) import_web_config preview || true; press_any_key ;;
             2) check_root; import_web_config import || true; press_any_key ;;
+            3) list_web_users || true; press_any_key ;;
+            4|5)
+                check_root
+                user=$(read_choice "WEB user" "")
+                if [ -n "$user" ]; then
+                    if [ "$choice" = 4 ]; then
+                        change_web_access enable "$user" || true
+                    else
+                        change_web_access disable "$user" || true
+                    fi
+                fi
+                press_any_key
+                ;;
             0|"") return ;;
         esac
     done
@@ -20439,6 +20532,41 @@ show_web_status() {
         printf '  Import snapshot: saved\n'
     fi
 }
+
+list_web_users() {
+    _telemt_web_config users "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE"
+}
+
+change_web_access() (
+    umask 077
+    local action="$1" user="$2" config="${CONFIG_DIR}/config.toml"
+    local original candidate
+    exec 8>"${CONFIG_DIR}/.config.lock" || return 1
+    _lock_fd 8 || { log_error "Telemt configuration is in use. Try again."; return 1; }
+    if ! is_proxy_running || ! _engine_config_in_sync "$config" "$CONTAINER_NAME"; then
+        log_error "The running Telemt config could not be verified. WEB access was not changed."
+        return 1
+    fi
+
+    original=$(mktemp "${CONFIG_DIR}/.web-original.XXXXXX") || return 1
+    trap 'rm -f -- "$original" ${candidate:+"$candidate"}' EXIT
+    candidate=$(mktemp "${CONFIG_DIR}/.web-candidate.XXXXXX") || return 1
+    cat "$config" > "$original" || return 1
+    _telemt_web_config "$action" "$original" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$user" "$candidate" || return 1
+
+    # Keep the config inode. Never restart the proxy as a fallback for a WEB action.
+    if ! cat "$candidate" > "$config" || ! _engine_config_in_sync "$config" "$CONTAINER_NAME" ||
+       ! docker kill -s SIGHUP "$CONTAINER_NAME" >/dev/null 2>&1; then
+        if ! cat "$original" > "$config"; then
+            log_error "WEB update failed and the previous config could not be restored."
+            return 1
+        fi
+        log_error "WEB update failed. The previous config was restored."
+        return 1
+    fi
+    audit_log "web $action $user"
+    printf 'WEB access saved for %s. Telemt reload requested.\n' "$user"
+)
 
 import_web_config() (
     umask 077
@@ -20613,6 +20741,8 @@ def write_snapshot(path, snapshot):
 
 
 def read_snapshot(path):
+    if not path.is_file():
+        raise ConfigError("Import the existing WEB configuration first.")
     snapshot = json.loads(path.read_text(encoding="utf-8"))
     if snapshot.get("version") != 1:
         raise ConfigError("Unsupported WEB import snapshot format.")
@@ -20649,17 +20779,51 @@ def run(action, config_path, *args):
         print("\n".join(describe(config)))
         return
 
+    state = Path(args[0])
+    if action in ("users", "enable", "disable"):
+        imported, baseline = read_snapshot(state)
+        active = web_users(config)
+        managed = web_users(imported)
+        native = set(baseline.get("access", {}).get("users", {}))
+        secrets_file = Path(args[1])
+        if secrets_file.is_file():
+            native.update(line.partition("|")[0] for line in secrets_file.read_text(encoding="utf-8").splitlines()
+                          if not line.startswith("#"))
+        manageable = {user for user in managed if user not in native
+                      and active.get(user) == managed[user]
+                      and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user)}
+        overrides = config["access"].get("user_enabled", {})
+        if action == "users":
+            for user in sorted(manageable):
+                print(f"{user}|{'enabled' if overrides.get(user, True) else 'disabled'}")
+            return
+        user = args[2]
+        if user not in manageable:
+            raise ConfigError("No independently managed WEB user with this name.")
+
     try:
         import tomli_w
     except ImportError:
         raise ConfigError("WEB import requires the Python tomli-w package (python3-tomli-w).") from None
 
-    state = Path(args[0])
+    if action in ("enable", "disable"):
+        record_web_access(config, user, False if action == "disable" else None)
+        rendered = tomli_w.dumps(config)
+        load_config(rendered)
+        Path(args[3]).write_text(rendered, encoding="utf-8")
+        return
+
     if action == "merge":
         imported, baseline = read_snapshot(state)
         merged = apply_changes(imported, baseline, config)
         if web_users(merged) != web_users(imported):
             raise ConfigError("A native configuration change conflicts with imported WEB credentials.")
+        # Per-user WEB access is owned by the live config after import. A native
+        # regeneration must keep those overrides, including an explicit re-enable.
+        live = load_config(Path(args[1]).read_text(encoding="utf-8"))
+        current_access = live.get("access", {}).get("user_enabled", {})
+        for user in web_users(imported):
+            record_web_access(merged, user, current_access.get(user))
         rendered = tomli_w.dumps(merged)
         load_config(rendered)
         config_path.write_text(rendered, encoding="utf-8")
@@ -20678,6 +20842,18 @@ def run(action, config_path, *args):
 
     write_snapshot(state, {"version": 1, "config": text, "baseline": baseline})
     print("WEB configuration imported. The running proxy was not reloaded.")
+
+
+def record_web_access(config, user, value):
+    access = config["access"]
+    if value is not None:
+        if not isinstance(value, bool):
+            raise ValueError
+        access.setdefault("user_enabled", {})[user] = value
+    elif "user_enabled" in access:
+        access["user_enabled"].pop(user, None)
+        if not access["user_enabled"]:
+            del access["user_enabled"]
 
 
 try:

@@ -109,8 +109,12 @@ send_proxy_qr_to() { printf '%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5" >> "$SEN
 _tg_metrics_raw() { printf ''; }
 
 cat > "$INSTALL_DIR/mtproxymax" <<'EOS'
-#!/bin/bash
+#!/bin/sh
 printf '%s\n' "$*" >> "$MTPX_CALLS"
+case "$*" in
+    'web users') printf 'web-test|enabled\n' ;;
+    'web disable web-test') [ "${MTPX_WEB_FAIL:-false}" = false ] || exit 1 ;;
+esac
 exit 0
 EOS
 chmod +x "$INSTALL_DIR/mtproxymax"
@@ -146,6 +150,31 @@ assert_eq "unknown admin role cannot retrieve a link" "" "$(cat "$SENDS")"
 assert_contains "unknown admin role is denied" "Permission denied" "$(cat "$ANSWERS")"
 run_cb none 999 "u:k:alice"
 assert_eq "unauthenticated user cannot retrieve a link" "" "$(cat "$SENDS")"
+
+run_cb superadmin 111 'w:l:0'
+assert_contains 'WEB list shows the configured user' 'web-test · enabled' "$(cat "$EDITS")"
+assert_contains 'WEB user opens confirmation' 'w:ask-disable:web-test:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:ask-disable:web-test:0'
+assert_contains 'confirmation targets the selected WEB user' 'w:disable:web-test:0' "$(cat "$EDITS")"
+assert_eq 'opening confirmation never mutates access' '' "$(cat "$CALLS")"
+run_cb superadmin 111 'w:disable:web-test:0'
+assert_contains 'a private superadmin can revoke WEB access' 'web disable web-test' "$(cat "$CALLS")"
+assert_contains 'the bot reports a requested reload' 'Telemt reload requested' "$(cat "$ANSWERS")"
+run_cb superadmin 111 'w:enable:web-test:0'
+assert_contains 'a private superadmin can restore WEB access' 'web enable web-test' "$(cat "$CALLS")"
+
+export MTPX_WEB_FAIL=true
+run_cb superadmin 111 'w:disable:web-test:0'
+assert_contains 'WEB command failure is shown' 'WEB access change failed' "$(cat "$ANSWERS")"
+unset MTPX_WEB_FAIL
+run_cb superadmin -111 'w:disable:web-test:0'
+assert_contains 'WEB access requires a private chat' 'private chat' "$(cat "$ANSWERS")"
+assert_eq 'a group can never change WEB access' '' "$(cat "$CALLS")"
+run_cb reseller 333 'w:disable:web-test:0'
+assert_contains 'resellers cannot manage WEB access' 'Permission denied' "$(cat "$ANSWERS")"
+assert_eq 'a reseller can never change WEB access' '' "$(cat "$CALLS")"
+run_cb none 999 'w:l:0'
+assert_eq 'unauthenticated chats cannot enumerate WEB users' '' "$(cat "$CALLS")"
 
 # ── Every path answers the callback exactly once ─────────────────────────────
 # Without this the client spins forever, so it must hold on denial, error and
@@ -263,7 +292,7 @@ cap_leaks() {
         case "$key" in
             # Destructive verbs must be superadmin because _process_cmd
             # re-checks superadmin inside /mp_remove.
-            a:remove|c:remove)
+            a:remove|c:remove|w)
                 [ "$cap" = "superadmin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             a:enable|a:disable|a:rotate|c:enable|c:disable|c:rotate|u:l|u:s|t|t:w|t:u|y|y:e|s)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;

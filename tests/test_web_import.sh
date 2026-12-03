@@ -114,6 +114,39 @@ assert "web" not in instance and "web-test" not in instance["access"]["users"]
 PY
 echo '  PASS  normal native user creation keeps the WEB link identity and manual settings'
 
+# WEB access changes are applied in place and survive an ordinary regeneration.
+is_proxy_running() { return 0; }
+_engine_config_in_sync() { return 0; }
+docker() {
+    [ "$*" = "kill -s SIGHUP mtproxymax" ] || return 1
+    printf '%s\n' "$*" >> "$test_dir/signals"
+    [ "${fail_signal:-false}" = false ]
+}
+[[ "$(cli_main web users)" == 'web-test|enabled' ]]
+cli_main web disable web-test
+[[ "$(cli_main web users)" == 'web-test|disabled' ]]
+generate_telemt_config
+[[ "$(cli_main web users)" == 'web-test|disabled' ]]
+[ "$(wc -l < "$test_dir/signals")" -eq 1 ]
+
+cp "$config" "$test_dir/disabled.toml"
+fail_signal=true
+if cli_main web enable web-test >/dev/null 2>&1; then
+    echo 'WEB access reported success after a failed reload signal' >&2
+    exit 1
+fi
+cmp "$config" "$test_dir/disabled.toml"
+fail_signal=false
+if cli_main web disable native >/dev/null 2>&1; then
+    echo 'WEB controls unexpectedly accepted an ordinary native user' >&2
+    exit 1
+fi
+cmp "$config" "$test_dir/disabled.toml"
+cli_main web enable web-test
+generate_telemt_config
+[[ "$(cli_main web users)" == 'web-test|enabled' ]]
+echo '  PASS  only imported WEB users can be toggled, access survives regeneration, and a failed reload restores the config'
+
 # A conflicting primary render or a corrupt snapshot must leave the live config readable.
 cp "$config" "$test_dir/active.toml"
 cp "$SECRETS_FILE" "$test_dir/secrets.before"
