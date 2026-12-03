@@ -1975,12 +1975,13 @@ flush_traffic_to_disk() {
                 esac
             fi
         fi
-        [ -f "$SECRETS_FILE" ] && while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
-            [[ "$label" =~ ^# ]] && continue; [ -z "$secret" ] && continue
-            [ "$enabled" != "true" ] && continue
+        local transport
+        while IFS='|' read -r label transport; do
+            [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] || continue
             local ui uo
             ui=$(echo "$_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_from_client_total\\{.*user=\"" u "\"" {print $NF}')
             uo=$(echo "$_metrics" | awk -v u="$label" '$0 ~ "^telemt_user_octets_to_client_total\\{.*user=\"" u "\"" {print $NF}')
+            if [ "$transport" = web ] && [ -z "$ui$uo" ]; then continue; fi
             ui=${ui:-0}; uo=${uo:-0}
             local si=${_fu_snap_in["$label"]:-0} so=${_fu_snap_out["$label"]:-0}
             local di=$((ui - si)) doo=$((uo - so))
@@ -1992,7 +1993,14 @@ flush_traffic_to_disk() {
             fi
             _fu_snap_in["$label"]=$ui
             _fu_snap_out["$label"]=$uo
-        done < "$SECRETS_FILE"
+        done < <(
+            if [ -f "$SECRETS_FILE" ]; then
+                awk -F'|' '$2 != "" && $4 == "true" {print $1 "|native"}' "$SECRETS_FILE"
+            fi
+            if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
+                list_web_users 2>/dev/null | awk -F'|' '{print $1 "|web"}'
+            fi
+        )
     fi
     # If metrics unavailable, still save existing cumulative (don't lose what we have)
     # Snapshot resets to 0 so next session starts fresh
@@ -10325,6 +10333,62 @@ check_update_sha_bg() {
     } &
 }
 
+update_manager_only() (
+    umask 077
+    local source="$1" installed="${INSTALL_DIR}/mtproxymax" bot="${INSTALL_DIR}/mtproxymax-telegram.sh"
+    local stage backup bot_running=false refresh_bot=false
+    [ -r "$source" ] && [ -f "$installed" ] || { log_error "A readable upgrade script and existing MTProxyMax install are required."; return 1; }
+    exec 8>"${INSTALL_DIR}/.manager-update.lock" || return 1
+    _lock_fd 8 || { log_error "Another manager update is in progress."; return 1; }
+    stage=$(mktemp -d "${INSTALL_DIR}/.manager-update.XXXXXX") || return 1
+    trap 'rm -f -- "$stage/mtproxymax" "$stage/mtproxymax-telegram.sh"; rmdir -- "$stage"' EXIT
+    cp -- "$source" "$stage/mtproxymax" && chmod 755 "$stage/mtproxymax" || return 1
+    if ! bash -n "$stage/mtproxymax" || ! grep -Fxq 'GITHUB_REPO="SamNet-dev/MTProxyMax"' "$stage/mtproxymax"; then
+        log_error "The candidate is not a valid MTProxyMax script."
+        return 1
+    fi
+    if [ -f "${CONFIG_DIR}/.web-import.json" ]; then
+        if ! python3 -I -c 'import tomli_w' >/dev/null 2>&1 ||
+           ! INSTALL_DIR="$INSTALL_DIR" CONFIG_DIR="$CONFIG_DIR" SECRETS_FILE="$SECRETS_FILE" \
+               bash "$stage/mtproxymax" web users >/dev/null 2>&1; then
+            log_error "The candidate could not read the deployed WEB configuration or its Python dependency is missing."
+            return 1
+        fi
+    fi
+
+    if [ -f "$bot" ]; then
+        refresh_bot=true
+        telegram_service_running && bot_running=true
+        bash -c 'MTPROXYMAX_SOURCE_ONLY=true source "$1"; INSTALL_DIR="$2"; telegram_generate_service_script' \
+            bash "$stage/mtproxymax" "$stage" || return 1
+        bash -n "$stage/mtproxymax-telegram.sh" || return 1
+    fi
+
+    mkdir -p "$BACKUP_DIR" || return 1
+    backup=$(mktemp -d "${BACKUP_DIR}/manager-only.XXXXXX") || return 1
+    cp -p -- "$installed" "$backup/mtproxymax" || return 1
+    if $refresh_bot; then cp -p -- "$bot" "$backup/mtproxymax-telegram.sh" || return 1; fi
+    log_info "Manager and bot rollback files: $backup"
+
+    mv -f -- "$stage/mtproxymax" "$installed" || return 1
+    if $refresh_bot && { ! mv -f -- "$stage/mtproxymax-telegram.sh" "$bot" ||
+       { $bot_running && ! telegram_restart_service; }; }; then
+        if ! cp -p -- "$backup/mtproxymax" "$stage/mtproxymax" || ! mv -f -- "$stage/mtproxymax" "$installed" ||
+           ! cp -p -- "$backup/mtproxymax-telegram.sh" "$stage/mtproxymax-telegram.sh" ||
+           ! mv -f -- "$stage/mtproxymax-telegram.sh" "$bot"; then
+            log_error "Automatic rollback failed. Restore the manager and bot from $backup."
+            return 1
+        fi
+        if $bot_running && ! telegram_restart_service; then
+            log_error "Previous manager and bot files restored. Start the previous bot service manually."
+        else
+            log_error "Bot update failed. Previous manager and bot restored."
+        fi
+        return 1
+    fi
+    log_success "Manager updated. Telemt configuration and container were left in place."
+)
+
 self_update() {
     # Prevent concurrent updates
     if command -v flock &>/dev/null; then
@@ -12552,12 +12616,19 @@ update_traffic() {
             function lbl(s, k,    p, q) { p=index(s,k"=\""); if(!p) return ""; s=substr(s,p+length(k)+2); q=index(s,"\""); return q ? substr(s,1,q-1) : "" }
             /^telemt_user_octets_from_client_total\{/ { u=lbl($0,"user"); if(u) rx[u]+=$NF }
             /^telemt_user_octets_to_client_total\{/   { u=lbl($0,"user"); if(u) tx[u]+=$NF }
-            END { for(u in rx) printf "%s|%.0f|%.0f\n",u,rx[u]+0,tx[u]+0 }
+            END { for(u in tx) rx[u]+=0; for(u in rx) printf "%s|%.0f|%.0f\n",u,rx[u]+0,tx[u]+0 }
         ')
     fi
-    while IFS='|' read -r label secret created enabled _mc _mi _q _ex _notes _adtag || [ -n "$label" ]; do
-        [[ "$label" =~ ^# ]] && continue; [ -z "$secret" ] && continue
-        [ "$enabled" != "true" ] && continue
+    local transport first_web_sample
+    while IFS='|' read -r label transport; do
+        [ -n "$label" ] || continue
+        first_web_sample=false
+        if [ "$transport" = web ]; then
+            # Missing series can occur while a profile is idle or disabled.
+            # Keep its last counters so the next sample cannot double count them.
+            [ -n "${_parsed_ui[$label]+present}" ] || continue
+            [ -n "${_prev_user_in[$label]+present}" ] || first_web_sample=true
+        fi
         local ui=${_parsed_ui["$label"]:-0} uo=${_parsed_uo["$label"]:-0}
         local prev_ui=${_prev_user_in["$label"]:-0}
         local prev_uo=${_prev_user_out["$label"]:-0}
@@ -12567,11 +12638,23 @@ update_traffic() {
         [ "$dou" -lt 0 ] 2>/dev/null && dou=$uo
         _cum_user_in["$label"]=$(( ${_cum_user_in["$label"]:-0} + du ))
         _cum_user_out["$label"]=$(( ${_cum_user_out["$label"]:-0} + dou ))
-        _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
-        _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
+        if [ "$first_web_sample" = false ]; then
+            _bucket_user_in["$label"]=$(( ${_bucket_user_in["$label"]:-0} + du ))
+            _bucket_user_out["$label"]=$(( ${_bucket_user_out["$label"]:-0} + dou ))
+        fi
         _prev_user_in["$label"]=$ui
         _prev_user_out["$label"]=$uo
-    done < "$SECRETS_FILE"
+    done < <(
+        if [ -f "$SECRETS_FILE" ]; then
+            while IFS='|' read -r label secret created enabled _ || [ -n "$label" ]; do
+                [[ "$label" =~ ^[A-Za-z0-9_-]+$ ]] && [ -n "$secret" ] && [ "$enabled" = true ] || continue
+                printf '%s|native\n' "$label"
+            done < "$SECRETS_FILE"
+        fi
+        if [ -f "${CONFIG_DIR:-${INSTALL_DIR}/mtproxy}/.web-import.json" ]; then
+            "${INSTALL_DIR}/mtproxymax" web users 2>/dev/null | awk -F'|' '{print $1 "|web"}'
+        fi
+    )
 
     save_traffic
 }
@@ -13517,6 +13600,17 @@ _tg_pending_run() {
                 return 1
             fi
             ;;
+        web-quota|web-ips|web-expires)
+            if ! [[ "$chat" =~ ^[1-9][0-9]*$ ]] || [ "$(_check_tg_role "$chat")" != superadmin ]; then
+                return 1
+            fi
+            if _cb_apply_web_limit "${verb#web-}" "$target" "$value"; then
+                tg_send_to "$chat" "✅ *$(_esc "$target")*: ${_CB_TOAST}"
+            else
+                tg_send_to "$chat" "❌ ${_CB_TOAST}"
+                return 1
+            fi
+            ;;
         *)
             tg_send_to "$chat" "❌ That prompt is no longer valid."
             return 1
@@ -14209,9 +14303,14 @@ _cb_render_tpl_picker() {
 # totals fit comfortably, and a selector would need a fifth field the callback
 # grammar does not have, costing the origin page on the way back.
 _cb_render_user_traffic() {
-    local label="$1" page="${2:-0}"
+    local label="$1" page="${2:-0}" scope="${3:-u}" _line
     ! _cb_label_ok "$label" && { _CB_TOAST="Invalid label"; return 1; }
-    ! _cb_secret_exists "$label" && { _CB_TOAST="Secret '$label' not found"; return 1; }
+    if [ "$scope" = w ]; then
+        _line=$(_cb_web_user_record "$label") || { _CB_TOAST="WEB user unavailable"; return 1; }
+    else
+        ! _cb_secret_exists "$label" && { _CB_TOAST="Secret '$label' not found"; return 1; }
+        _line=$(grep -m1 -E "^${label}\|" "$SECRETS_FILE" 2>/dev/null)
+    fi
     [[ "$page" =~ ^[0-9]+$ ]] || page=0
 
     local _now _w
@@ -14235,20 +14334,19 @@ _cb_render_user_traffic() {
 
     # The card carries the same quota/expiry context as the user card, so an
     # operator reading the traffic does not have to navigate back to judge it.
-    local _line _q _ex
-    _line=$(grep -E "^${label}\|" "$SECRETS_FILE" 2>/dev/null | head -1)
+    local _q _ex
     IFS='|' read -r _ _ _ _ _ _ _q _ex _ <<< "$_line"
     if [ -n "$_q" ] && [ "$_q" -gt 0 ] 2>/dev/null; then
         local _cum=$(( ${_cum_user_in[$label]:-0} + ${_cum_user_out[$label]:-0} ))
-        local _pct=$(( (_cum * 100) / _q ))
-        [ "$_pct" -gt 100 ] && _pct=100
+        local _pct
+        _pct=$(_cb_quota_percent "$_cum" "$_q")
         _msg+="\n\n🧮 quota $(_cb_bar "$_pct") ${_pct}% of $(format_bytes "$_q")"
     fi
     [ -n "$_ex" ] && [ "$_ex" != "0" ] && _msg+="\n⏳ expires $(_cb_expiry_text "$_ex")"
 
     _kb_reset
-    _kb_row "🔄 Refresh|u:t:${label}:${page}" "⚙️ Manage|u:m:${label}:${page}"
-    _kb_row "◀ Back|u:s:${label}:${page}"
+    _kb_row "🔄 Refresh|${scope}:t:${label}:${page}" "⚙️ Manage|${scope}:m:${label}:${page}"
+    _kb_row "◀ Back|${scope}:s:${label}:${page}"
     _cb_edit "$_msg" "$(_kb_json)"
 }
 
@@ -14261,12 +14359,13 @@ _cb_quota_reset_day() {
 }
 
 _cb_expiry_text() {
-    local ex="$1" e days
+    local ex="$1" e days now
     if [ -z "$ex" ] || [ "$ex" = "0" ]; then printf 'never'; return 0; fi
     e=$(_iso_to_epoch "$ex")
     if [ "${e:-0}" -gt 0 ] 2>/dev/null; then
-        days=$(( (e - $(date +%s)) / 86400 ))
-        if [ "$days" -lt 0 ]; then printf 'expired (%s)' "$ex"
+        now=$(date +%s)
+        days=$(( (e - now) / 86400 ))
+        if [ "$e" -le "$now" ]; then printf 'expired (%s)' "$ex"
         else printf 'in %sd (%s)' "$days" "$ex"; fi
     else
         printf '%s' "$ex"
@@ -14832,7 +14931,7 @@ _tg_button_bar() {
 }
 
 _cb_render_web_users() {
-    local page="${1:-0}" listing index label status action last
+    local page="${1:-0}" listing index label status last
     local -a rows=()
     [[ "$page" =~ ^(0|[1-9][0-9]{0,4})$ ]] || page=0
     _kb_reset
@@ -14853,12 +14952,8 @@ _cb_render_web_users() {
     for (( index=page*8; index < ${#rows[@]} && index < (page+1)*8; index++ )); do
         IFS='|' read -r label status <<< "${rows[index]}"
         _cb_label_ok "$label" || continue
-        case "$status" in
-            enabled) action=disable ;;
-            disabled) action=enable ;;
-            *) continue ;;
-        esac
-        _kb_row "$label · $status|$(_cb_enc w "ask-$action" "$label" "$page")"
+        case "$status" in enabled|disabled) ;; *) continue ;; esac
+        _kb_row "$label · $status|$(_cb_enc w s "$label" "$page")"
     done
     _kb_row "$( [ "$page" -gt 0 ] && printf '◀|w:l:%s' "$((page-1))" )" \
             "$( [ "$page" -lt "$last" ] && printf '▶|w:l:%s' "$((page+1))" )"
@@ -14866,10 +14961,115 @@ _cb_render_web_users() {
     _cb_edit '🌐 *WEB Users* · configured access' "$(_kb_json)"
 }
 
+_cb_web_user_record() {
+    _cb_label_ok "$1" && "${INSTALL_DIR}/mtproxymax" web info "$1" 2>/dev/null || {
+        _CB_TOAST="WEB user unavailable"
+        return 1
+    }
+}
+
+_cb_quota_percent() {
+    awk -v used="$1" -v quota="$2" 'BEGIN {printf "%d", (used >= quota ? 100 : used / quota * 100)}'
+}
+
+_cb_render_web_profile() {
+    local label="$1" page="$2" view="$3" record enabled ips quota expiry
+    record=$(_cb_web_user_record "$label") || { _CB_TOAST="WEB user unavailable"; return 1; }
+    IFS='|' read -r _ _ _ enabled _ ips quota expiry _ <<< "$record"
+    local msg in out count=0 active_ips=0 metric_label metric_conns metric_ips
+    in="${_cum_user_in[$label]:-0}"
+    out="${_cum_user_out[$label]:-0}"
+    while IFS='|' read -r metric_label metric_conns metric_ips; do
+        if [ "$metric_label" = "$label" ]; then count="$metric_conns"; active_ips="$metric_ips"; break; fi
+    done < <(_cb_user_metrics)
+
+    _kb_reset
+    if [ "$view" = m ]; then
+        msg="⚙️ *Manage $(_esc "$label")* · WEB\\n\\n"
+        _kb_row "🧮 Quota|w:q:${label}:${page}" "🌐 IPs|w:i:${label}:${page}"
+        _kb_row "⏳ Expiry|w:x:${label}:${page}" "◀ Back|w:s:${label}:${page}"
+    else
+        msg="👤 *$(_esc "$label")* · WEB\\n"
+        if [ "$enabled" = true ]; then
+            msg+="🔌 🟢 active"
+            _kb_row "⏸ Disable|w:ask-disable:${label}:${page}"
+        else
+            msg+="🔌 🔴 disabled"
+            _kb_row "▶️ Enable|w:ask-enable:${label}:${page}"
+        fi
+        msg+=" · 📡 ${count} conn / ${active_ips} IP\\n"
+        msg+="📊 since reset: ↓ $(format_bytes "$out") ↑ $(format_bytes "$in")\\n"
+        _kb_row "🔄 Refresh|w:s:${label}:${page}" "⚙️ Manage|w:m:${label}:${page}"
+        _kb_row "📊 Traffic|w:t:${label}:${page}" "◀ Back|w:l:${page}"
+    fi
+    if [ "${quota:-0}" -gt 0 ] 2>/dev/null; then
+        local pct; pct=$(_cb_quota_percent "$((in + out))" "$quota")
+        msg+="🧮 quota $(_cb_bar "$pct") ${pct}% of $(format_bytes "$quota")\\n"
+    else
+        msg+="🧮 quota unlimited\\n"
+    fi
+    msg+="🌐 Max IPs: $([ "${ips:-0}" -gt 0 ] && printf '%s' "$ips" || printf 'unlimited')\\n"
+    msg+="⏳ Expires: $(_cb_expiry_text "$expiry")"
+    _cb_edit "$msg" "$(_kb_json)"
+}
+
+_cb_web_limit_picker() {
+    local field="$1" label="$2" page="$3" title presets value
+    if ! _cb_web_user_record "$label" >/dev/null; then _CB_TOAST="WEB user unavailable"; return 1; fi
+    case "$field" in
+        q) title="Quota"; presets="5G 10G 50G 100G 0" ;;
+        i) title="Max IPs"; presets="1 3 5 10 0" ;;
+        x) title="Expiry"; presets="7 30 90 365 0" ;;
+        *) return 1 ;;
+    esac
+    _kb_reset
+    local -a buttons=()
+    for value in $presets; do
+        buttons+=("$(_kb_spec "$(_cb_preset_label "$field" "$value")" w "set$field" "$label" "$value")")
+        if [ "${#buttons[@]}" = 2 ]; then _kb_row "${buttons[@]}"; buttons=(); fi
+    done
+    _kb_row "${buttons[@]}"
+    _kb_row "✏️ Custom…|w:z:${label}:${field}" "◀ Back|w:m:${label}:${page}"
+    local msg="🧮 *${title} — $(_esc "$label")*"
+    [ "$field" = i ] && msg+="\\n_∞ uses the server default._"
+    _cb_edit "$msg" "$(_kb_json)"
+}
+
+_cb_apply_web_limit() {
+    local field="$1" label="$2" value="$3"
+    if _cb_label_ok "$label" && "${INSTALL_DIR}/mtproxymax" web setlimit "$label" "$field" "$value" >/dev/null 2>&1; then
+        _CB_TOAST="Limit saved. Telemt reload requested."
+        return 0
+    fi
+    _CB_TOAST="WEB limit update failed. Check the value and configuration."
+    _CB_ALERT=true
+    return 1
+}
+
 _cb_web_action() {
     local action="$_CB_ACT" label="$_CB_TGT" page="${_CB_PAGE:-0}"
     case "$action" in
         l) _cb_render_web_users "${label:-0}" ;;
+        s|m) _cb_render_web_profile "$label" "$page" "$action" ;;
+        t) _cb_render_user_traffic "$label" "$page" w ;;
+        q|i|x) _cb_web_limit_picker "$action" "$label" "$page" ;;
+        setq|seti|setx|z)
+            local field hint field_code="${action#set}"
+            [ "$action" = z ] && field_code="$page"
+            case "$field_code" in
+                q) field=quota; hint='Enter a size such as 5G or 0 to clear.' ;;
+                i) field=ips; hint='Enter an IP count or 0 for the server default.' ;;
+                x) field=expires; hint='Enter days, YYYY-MM-DD or 0 for no expiry.' ;;
+                *) return 1 ;;
+            esac
+            if [ "$action" = z ]; then
+                if ! _cb_web_user_record "$label" >/dev/null; then _CB_TOAST="WEB user unavailable"; return 1; fi
+                _tg_pending_prompt "$_CB_CHAT" "web-$field" "$label" "$hint"
+            else
+                _cb_apply_web_limit "$field" "$label" "$page" || return 1
+                _cb_render_web_profile "$label" 0 m
+            fi
+            ;;
         ask-enable|ask-disable)
             _cb_label_ok "$label" || return 1
             action="${action#ask-}"
@@ -17397,6 +17597,9 @@ show_cli_help() {
     echo -e "    ${GREEN}web import${NC} [--dry-run]  Adopt the existing WEB config on the primary instance"
     echo -e "    ${GREEN}web users${NC}          List imported WEB users and configured access"
     echo -e "    ${GREEN}web enable|disable${NC} <user>  Change imported WEB access"
+    echo -e "    ${GREEN}web info${NC} <user>     Show configured WEB limits"
+    echo -e "    ${GREEN}web setlimit${NC} <user> <quota|ips|expires> <value>"
+    echo -e "    ${GREEN}web prepare${NC} <domain> <public-ip> <bind-ip> <proxy-ip> <decoy-url> <user> [carrier] [port]"
     echo ""
     echo -e "  ${BOLD}Secret Management:${NC}"
     echo -e "    ${GREEN}secret add${NC} <label>      Add a new secret"
@@ -17629,6 +17832,7 @@ show_cli_help() {
     echo -e "    ${GREEN}install${NC}                 Run installation wizard"
     echo -e "    ${GREEN}menu${NC}                    Open interactive menu"
     echo -e "    ${GREEN}update${NC}                  Check for updates"
+    echo -e "    ${GREEN}update --manager-only${NC} <verified-local-script>  Update manager and bot without restarting Telemt"
     echo -e "    ${GREEN}uninstall${NC}               Remove MTProxyMax"
     echo -e "    ${GREEN}version${NC}                 Show version"
     echo -e "    ${GREEN}help${NC}                    Show this help"
@@ -17926,12 +18130,26 @@ cli_main() {
                 import) check_root; import_web_config import ;;
                 'import --dry-run') import_web_config preview ;;
                 users) list_web_users ;;
+                'info '*)
+                    [ "$#" -eq 2 ] || { log_error "Usage: mtproxymax web info <user>"; return 1; }
+                    _telemt_web_config info "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$2"
+                    ;;
+                'setlimit '*)
+                    [ "$#" -eq 4 ] || { log_error "Usage: mtproxymax web setlimit <user> <quota|ips|expires> <value>"; return 1; }
+                    check_root
+                    change_web_access "$@"
+                    ;;
+                'prepare '*)
+                    shift
+                    check_root
+                    prepare_web_config "$@"
+                    ;;
                 'enable '*|'disable '*)
                     [ "$#" -eq 2 ] || { log_error "Usage: mtproxymax web $1 <user>"; return 1; }
                     check_root
                     change_web_access "$1" "$2"
                     ;;
-                *) log_error "Usage: mtproxymax web status | import [--dry-run] | users | enable <user> | disable <user>"; return 1 ;;
+                *) log_error "Usage: mtproxymax web status | import [--dry-run] | users | info | setlimit | prepare | enable | disable"; return 1 ;;
             esac
             ;;
 
@@ -19436,7 +19654,14 @@ cli_main() {
         update)
             check_root
             load_settings
-            self_update
+            if [ "${1:-}" = --manager-only ] && [ "$#" -eq 2 ]; then
+                update_manager_only "$2"
+            elif [ "$#" -eq 0 ]; then
+                self_update
+            else
+                log_error "Usage: mtproxymax update [--manager-only <verified-local-script>]"
+                return 1
+            fi
             ;;
 
         rebuild)
@@ -20503,7 +20728,7 @@ show_web_menu() {
         clear_screen
         draw_header "WEB PROXY"
         show_web_status || true
-        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] List WEB users\n  [4] Enable WEB access\n  [5] Disable WEB access\n  [0] Back\n'
+        printf '\n  [1] Preview import\n  [2] Import existing WEB config\n  [3] List WEB users\n  [4] Enable WEB access\n  [5] Disable WEB access\n  [6] Prepare a new WEB endpoint\n  [0] Back\n'
         choice=$(read_choice "Choice" "0")
         case "$choice" in
             1) import_web_config preview || true; press_any_key ;;
@@ -20519,6 +20744,21 @@ show_web_menu() {
                         change_web_access disable "$user" || true
                     fi
                 fi
+                press_any_key
+                ;;
+            6)
+                check_root
+                local host public_ip bind_ip proxy_ip decoy user carrier port
+                host=$(read_choice "Dedicated WEB domain" "")
+                [ -n "$host" ] || continue
+                public_ip=$(read_choice "Public IP of the domain" "")
+                bind_ip=$(read_choice "Private Telemt listener IP" "127.0.0.1")
+                proxy_ip=$(read_choice "Direct TLS frontend IP as seen by Telemt" "127.0.0.1")
+                decoy=$(read_choice "Private HTTP decoy URL (host and port)" "")
+                user=$(read_choice "Separate WEB username" "web-test")
+                carrier=$(read_choice "Carrier" "websocket")
+                port=$(read_choice "Private listener port" "18080")
+                prepare_web_config "$host" "$public_ip" "$bind_ip" "$proxy_ip" "$decoy" "$user" "$carrier" "$port" || true
                 press_any_key
                 ;;
             0|"") return ;;
@@ -20537,6 +20777,15 @@ list_web_users() {
     _telemt_web_config users "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE"
 }
 
+prepare_web_config() (
+    umask 077
+    if [ "$#" -lt 6 ] || [ "$#" -gt 8 ]; then
+        log_error "Usage: mtproxymax web prepare <domain> <public-ip> <bind-ip> <proxy-ip> <decoy-url> <user> [carrier] [port]"
+        return 1
+    fi
+    _telemt_web_config prepare "${CONFIG_DIR}/config.toml" "$SECRETS_FILE" "$@"
+)
+
 change_web_access() (
     umask 077
     local action="$1" user="$2" config="${CONFIG_DIR}/config.toml"
@@ -20552,7 +20801,7 @@ change_web_access() (
     trap 'rm -f -- "$original" ${candidate:+"$candidate"}' EXIT
     candidate=$(mktemp "${CONFIG_DIR}/.web-candidate.XXXXXX") || return 1
     cat "$config" > "$original" || return 1
-    _telemt_web_config "$action" "$original" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$user" "$candidate" || return 1
+    _telemt_web_config "$action" "$original" "${CONFIG_DIR}/.web-import.json" "$SECRETS_FILE" "$user" "$candidate" "${@:3}" || return 1
 
     # Keep the config inode. Never restart the proxy as a fallback for a WEB action.
     if ! cat "$candidate" > "$config" || ! _engine_config_in_sync "$config" "$CONTAINER_NAME" ||
@@ -20594,12 +20843,16 @@ _telemt_web_config() {
     fi
 
     python3 -I - "$@" <<'PY'
+import ipaddress
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import tomllib
@@ -20768,6 +21021,114 @@ def check_native_users(secrets, state):
         raise ConfigError("A native secret belongs to an imported WEB access user.")
 
 
+WEB_USER_FIELDS = {
+    "quota": "user_data_quota",
+    "ips": "user_max_unique_ips",
+    "expires": "user_expirations",
+}
+
+
+def expiry_date(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise ValueError
+    return value.astimezone(timezone.utc)
+
+
+def parse_web_limit(access, user, field, value):
+    if field not in WEB_USER_FIELDS:
+        raise ConfigError("Choose a WEB limit: quota, ips or expires.")
+    if value == "0":
+        if field == "quota" and user in access.get("user_quota_periods", {}):
+            raise ConfigError("Clear the recurring quota period before removing this quota.")
+        return None
+    if field == "ips" and re.fullmatch(r"[1-9][0-9]{0,5}", value) and int(value) <= 100000:
+        return int(value)
+    if field == "quota":
+        size = re.fullmatch(r"([1-9][0-9]{0,18})([KMGT]?)", value.upper())
+        if size:
+            amount = int(size[1]) * 1024 ** ("KMGT".index(size[2]) + 1 if size[2] else 0)
+            if amount <= 2**63 - 1:
+                return amount
+    if field == "expires":
+        try:
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                expires = datetime.combine(date.fromisoformat(value), time(23, 59, 59), timezone.utc)
+            elif re.fullmatch(r"[1-9][0-9]{0,3}", value) and int(value) <= 3650:
+                now = datetime.now(timezone.utc).replace(microsecond=0)
+                current = access.get("user_expirations", {}).get(user)
+                expires = max(now, expiry_date(current) if current else now) + timedelta(days=int(value))
+            else:
+                raise ValueError
+            return expires.isoformat().replace("+00:00", "Z")
+        except (ValueError, OverflowError):
+            pass
+    raise ConfigError("Invalid limit. Use a size such as 5G, an IP count, or days or YYYY-MM-DD for expiry.")
+
+
+def prepare_endpoint(config, config_path, args, writer):
+    secrets_file, host, public, bind, proxy, decoy_url, user = args[:7]
+    carrier = args[7] if len(args) > 7 else "websocket"
+    if carrier not in ("websocket", "websocket-lanes", "https", "https-lanes"):
+        raise ConfigError("Choose a supported WEB carrier.")
+    host = host.lower()
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(host) > 253 or not re.fullmatch(rf"{label}(?:\.{label})+", host):
+        raise ConfigError("Enter an exact WEB domain name.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user):
+        raise ConfigError("Enter a WEB username of at most 32 letters, digits, underscores or hyphens.")
+
+    try:
+        port = int(args[8]) if len(args) > 8 else 18080
+        public, bind, proxy = map(ipaddress.ip_address, (public, bind, proxy))
+        decoy = urlsplit(decoy_url)
+        decoy_ip = ipaddress.ip_address(decoy.hostname or "")
+        if not (1 <= port <= 65535 and public.is_global and not public.is_multicast
+                and all(ip.is_private and not ip.is_unspecified and not ip.is_multicast and "%" not in str(ip)
+                        for ip in (bind, proxy, decoy_ip))
+                and decoy.scheme == "http" and decoy.port and decoy.path in ("", "/")
+                and not (decoy.username or decoy.password or decoy.query or decoy.fragment)):
+            raise ValueError
+    except ValueError:
+        raise ConfigError("Use a public IP, private listener and frontend IPs, and a private http://IP:port decoy.") from None
+
+    server = config.setdefault("server", {})
+    listeners = server.setdefault("listeners", [])
+    if (config_path.parent / ".web-import.json").exists() or config.get("web") or any(
+            item.get("transport") == "web" for item in listeners):
+        raise ConfigError("This configuration already contains WEB. Use the WEB import flow.")
+    if server.get("port", 443) == port or any(item.get("port") == port for item in listeners):
+        raise ConfigError("The requested WEB listener port is already in use in this configuration.")
+    if decoy_ip == bind and decoy.port == port:
+        raise ConfigError("The decoy and WEB listener must be different endpoints.")
+
+    users = config.setdefault("access", {}).setdefault("users", {})
+    native_db = Path(secrets_file)
+    reserved = native_db.is_file() and any(line.startswith(user + "|")
+                                           for line in native_db.read_text(encoding="utf-8").splitlines())
+    if user in users or reserved:
+        raise ConfigError("Choose a new WEB username to keep native and WEB credentials separate.")
+    key = secrets.token_hex(16)
+    users[user] = key
+    listeners.append({"ip": str(bind), "port": port, "transport": "web", "proxy_protocol": False,
+                      "web_client_ip_source": "x_forwarded_for", "web_trusted_proxy_cidrs": [f"{proxy}/{proxy.max_prefixlen}"]})
+    public_addr = f"[{public}]:443" if public.version == 6 else f"{public}:443"
+    config["web"] = {"enabled": True, "carrier": carrier, "vhosts": [{"host": host, "public_addr": public_addr,
+                     "decoy": {"mode": "http_upstream", "upstream": decoy_url},
+                     "profiles": [{"user": user, "secret_mode": "dd"}]}]}
+    rendered = writer.dumps(config)
+    load_config(rendered)
+    destination = Path(tempfile.mkdtemp(prefix=".web-prepare-", dir=config_path.parent))
+    (destination / "config.toml").write_text(rendered, encoding="utf-8")
+    (destination / "link.txt").write_text(f"tg://webproxy?server={host}&secret=dd{key}\n", encoding="utf-8")
+    print(f"Candidate and private link: {destination}")
+    bind_addr = f"[{bind}]:{port}" if bind.version == 6 else f"{bind}:{port}"
+    print(f"HTTPS frontend: {host}:443 -> http://{bind_addr}")
+    print("Use HTTP/1.1 Upgrade and forward Host and X-Forwarded-For from the TLS frontend.")
+    print("The active service was not changed. The new listener requires a planned Telemt restart.")
+
+
 def run(action, config_path, *args):
     text = config_path.read_text(encoding="utf-8")
     if action == "check-native":
@@ -20779,8 +21140,8 @@ def run(action, config_path, *args):
         print("\n".join(describe(config)))
         return
 
-    state = Path(args[0])
-    if action in ("users", "enable", "disable"):
+    state = Path(args[0]) if action != "prepare" else None
+    if action in ("users", "info", "enable", "disable", "setlimit"):
         imported, baseline = read_snapshot(state)
         active = web_users(config)
         managed = web_users(imported)
@@ -20800,14 +21161,34 @@ def run(action, config_path, *args):
         user = args[2]
         if user not in manageable:
             raise ConfigError("No independently managed WEB user with this name.")
+        if action == "info":
+            access = config["access"]
+            conns = access.get("user_max_tcp_conns", {}).get(user, access.get("user_max_tcp_conns_global_each", 0))
+            ips = access.get("user_max_unique_ips", {}).get(user, access.get("user_max_unique_ips_global_each", 0))
+            quota = access.get("user_data_quota", {}).get(user, 0)
+            expiry = access.get("user_expirations", {}).get(user)
+            expiry = expiry_date(expiry).isoformat().replace("+00:00", "Z") if expiry else "0"
+            if any(type(n) is not int or n < 0 for n in (conns, ips, quota)):
+                raise ValueError
+            print(f"{user}||0|{'true' if overrides.get(user, True) else 'false'}|{conns}|{ips}|{quota}|{expiry}||")
+            return
 
     try:
         import tomli_w
     except ImportError:
         raise ConfigError("WEB import requires the Python tomli-w package (python3-tomli-w).") from None
 
-    if action in ("enable", "disable"):
-        record_web_access(config, user, False if action == "disable" else None)
+    if action == "prepare":
+        prepare_endpoint(config, config_path, args, tomli_w)
+        return
+
+    if action in ("enable", "disable", "setlimit"):
+        if action == "setlimit":
+            field, value = args[4:6]
+            limit = parse_web_limit(config["access"], user, field, value)
+            set_web_user_value(config["access"], WEB_USER_FIELDS[field], user, limit)
+        else:
+            set_web_user_value(config["access"], "user_enabled", user, False if action == "disable" else None)
         rendered = tomli_w.dumps(config)
         load_config(rendered)
         Path(args[3]).write_text(rendered, encoding="utf-8")
@@ -20821,9 +21202,10 @@ def run(action, config_path, *args):
         # Per-user WEB access is owned by the live config after import. A native
         # regeneration must keep those overrides, including an explicit re-enable.
         live = load_config(Path(args[1]).read_text(encoding="utf-8"))
-        current_access = live.get("access", {}).get("user_enabled", {})
+        current_access = live.get("access", {})
         for user in web_users(imported):
-            record_web_access(merged, user, current_access.get(user))
+            for field in ("user_enabled", *WEB_USER_FIELDS.values()):
+                set_web_user_value(merged["access"], field, user, current_access.get(field, {}).get(user))
         rendered = tomli_w.dumps(merged)
         load_config(rendered)
         config_path.write_text(rendered, encoding="utf-8")
@@ -20844,16 +21226,13 @@ def run(action, config_path, *args):
     print("WEB configuration imported. The running proxy was not reloaded.")
 
 
-def record_web_access(config, user, value):
-    access = config["access"]
+def set_web_user_value(access, field, user, value):
     if value is not None:
-        if not isinstance(value, bool):
-            raise ValueError
-        access.setdefault("user_enabled", {})[user] = value
-    elif "user_enabled" in access:
-        access["user_enabled"].pop(user, None)
-        if not access["user_enabled"]:
-            del access["user_enabled"]
+        access.setdefault(field, {})[user] = value
+    elif field in access:
+        access[field].pop(user, None)
+        if not access[field]:
+            del access[field]
 
 
 try:

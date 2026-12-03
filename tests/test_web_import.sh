@@ -30,6 +30,18 @@ new_key=33333333333333333333333333333333
 
 secret_add native "$native_key" true > /dev/null
 generate_telemt_config
+cp "$config" "$test_dir/native-only.toml"
+cli_main web prepare web.example.com 1.2.3.4 127.0.0.1 127.0.0.1 http://127.0.0.1:8080 web-canary
+generated=("$CONFIG_DIR"/.web-prepare-*)
+grep -q 'carrier = "websocket"' "${generated[0]}/config.toml"
+grep -q '^tg://webproxy?server=web.example.com&secret=dd' "${generated[0]}/link.txt"
+cmp "$config" "$test_dir/native-only.toml"
+[ ! -e "$state" ]
+if cli_main web prepare web.example.com 1.2.3.4 0.0.0.0 127.0.0.1 http://127.0.0.1:8080 web-canary >/dev/null 2>&1; then
+    echo 'WEB preparation unexpectedly allowed a public bind' >&2
+    exit 1
+fi
+echo '  PASS  provisioning prepares an isolated WebSocket candidate and preserves the native config'
 # Simulate manual Telemt settings on the deployed primary instance.
 sed 's/^use_middle_proxy = true$/use_middle_proxy = false/' "$config" > "$test_dir/manual.toml"
 cat "$test_dir/manual.toml" > "$config"
@@ -146,6 +158,25 @@ cli_main web enable web-test
 generate_telemt_config
 [[ "$(cli_main web users)" == 'web-test|enabled' ]]
 echo '  PASS  only imported WEB users can be toggled, access survives regeneration, and a failed reload restores the config'
+
+cli_main web setlimit web-test quota 5G
+cli_main web setlimit web-test ips 3
+cli_main web setlimit web-test expires 2032-05-01
+[[ "$(cli_main web info web-test)" == 'web-test||0|true|0|3|5368709120|2032-05-01T23:59:59Z||' ]]
+generate_telemt_config
+[[ "$(cli_main web info web-test)" == 'web-test||0|true|0|3|5368709120|2032-05-01T23:59:59Z||' ]]
+cp "$config" "$test_dir/limits.toml"
+if cli_main web setlimit web-test expires 2032-02-31 >/dev/null 2>&1; then
+    echo 'Invalid expiry unexpectedly accepted' >&2
+    exit 1
+fi
+cmp "$config" "$test_dir/limits.toml"
+cli_main web setlimit web-test quota 0
+cli_main web setlimit web-test ips 0
+cli_main web setlimit web-test expires 0
+generate_telemt_config
+[[ "$(cli_main web info web-test)" == 'web-test||0|true|0|0|0|0||' ]]
+echo '  PASS  WEB quotas, IP limits and expiry survive regeneration, reject invalid values and can be cleared'
 
 # A conflicting primary render or a corrupt snapshot must leave the live config readable.
 cp "$config" "$test_dir/active.toml"

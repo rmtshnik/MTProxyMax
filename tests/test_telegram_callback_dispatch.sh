@@ -73,12 +73,13 @@ FNS="$TEST_TMPDIR/daemon-fns.sh"
 # NOTE: _check_tg_role is deliberately NOT extracted. Role resolution is
 # exercised elsewhere; here it is stubbed, and extracting the real one would
 # silently clobber that stub and make every role resolve to "none".
-for _fn in _tg_security_log _cb_label_ok _cb_enc _cb_dec; do
+for _fn in _tg_security_log _cb_label_ok _cb_enc _cb_dec _esc; do
     awk "/^${_fn}\\(\\)/,/^}\$/" "$DAEMON" >> "$FNS"
 done
 # The menu block is delimited by markers so the test exercises exactly what
 # ships rather than a copy that can silently drift.
 awk '/^# >>> TG_MENU_BEGIN$/,/^# <<< TG_MENU_END$/' "$DAEMON" >> "$FNS"
+awk '/^# >>> TG_PENDING_BEGIN$/,/^# <<< TG_PENDING_END$/' "$DAEMON" >> "$FNS"
 assert_eq "dispatcher extraction is valid bash" 0 \
     "$(bash -n "$FNS" 2>/dev/null; echo $?)"
 assert_eq "menu block was found in the daemon" 1 \
@@ -113,6 +114,7 @@ cat > "$INSTALL_DIR/mtproxymax" <<'EOS'
 printf '%s\n' "$*" >> "$MTPX_CALLS"
 case "$*" in
     'web users') printf 'web-test|enabled\n' ;;
+    'web info web-test') printf 'web-test||0|true|0|3|5368709120|2032-05-01T23:59:59Z||\n' ;;
     'web disable web-test') [ "${MTPX_WEB_FAIL:-false}" = false ] || exit 1 ;;
 esac
 exit 0
@@ -153,7 +155,23 @@ assert_eq "unauthenticated user cannot retrieve a link" "" "$(cat "$SENDS")"
 
 run_cb superadmin 111 'w:l:0'
 assert_contains 'WEB list shows the configured user' 'web-test · enabled' "$(cat "$EDITS")"
-assert_contains 'WEB user opens confirmation' 'w:ask-disable:web-test:0' "$(cat "$EDITS")"
+assert_contains 'WEB user opens its detail card' 'w:s:web-test:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:s:web-test:0'
+assert_contains 'WEB card offers traffic history' 'w:t:web-test:0' "$(cat "$EDITS")"
+assert_contains 'WEB card shows configured IP limit' 'Max IPs: 3' "$(cat "$EDITS")"
+assert_contains 'WEB card offers disable confirmation' 'w:ask-disable:web-test:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:m:web-test:0'
+assert_contains 'WEB manage card offers expiry' 'w:x:web-test:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:q:web-test:0'
+assert_contains 'WEB quota picker offers native-style presets' 'w:setq:web-test:5G' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:setq:web-test:5G'
+assert_contains 'WEB quota is routed through the WEB manager' 'web setlimit web-test quota 5G' "$(cat "$CALLS")"
+run_cb reseller 333 'w:seti:web-test:3'
+assert_eq 'resellers cannot change WEB limits' '' "$(cat "$CALLS")"
+_tg_pending_set 111 web-ips web-test
+ROLE_TO_RETURN=reseller
+_tg_pending_try 111 3
+assert_eq 'a pending WEB limit rechecks privileges before applying' '' "$(cat "$CALLS")"
 run_cb superadmin 111 'w:ask-disable:web-test:0'
 assert_contains 'confirmation targets the selected WEB user' 'w:disable:web-test:0' "$(cat "$EDITS")"
 assert_eq 'opening confirmation never mutates access' '' "$(cat "$CALLS")"
