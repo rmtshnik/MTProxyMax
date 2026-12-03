@@ -41,8 +41,8 @@ RUNLEVELS_DIR="${RUNLEVELS_DIR:-/etc/runlevels}"
 SCANNER_SHIELD_SET="mtp_scanners"
 CONTAINER_NAME="mtproxymax"
 DOCKER_IMAGE_BASE="mtproxymax-telemt"
-TELEMT_MIN_VERSION="3.5.9"
-TELEMT_COMMIT="e3f62db"  # Pinned: v3.5.9 — Kostenfaktor: Trusted Helper Argv0 for multi-call firewall binaries & ME lifecycle
+TELEMT_MIN_VERSION="3.5.17"
+TELEMT_COMMIT="66708d2"  # Pinned: v3.5.17 (66708d2) — API capabilities/schema discovery, dry-run validation, scoped DNS overrides (#970)
 GITHUB_REPO="SamNet-dev/MTProxyMax"
 REGISTRY_IMAGE="ghcr.io/samnet-dev/mtproxymax-telemt"
 
@@ -1150,7 +1150,7 @@ wait_for_docker() {
     return 1
 }
 
-# Build telemt Docker image from latest GitHub release binary
+# Obtain the pinned telemt image, or build the exact commit from source
 build_telemt_image() {
     local force="${1:-false}"
 
@@ -1158,14 +1158,14 @@ build_telemt_image() {
     local version="${TELEMT_MIN_VERSION}-${commit}"
 
     # Skip if image already exists (unless forced)
-    if [ "$force" != "true" ] && docker image inspect "${DOCKER_IMAGE_BASE}:${version}" &>/dev/null; then
+    if [ "$force" = "false" ] && docker image inspect "${DOCKER_IMAGE_BASE}:${version}" &>/dev/null; then
         return 0
     fi
 
     # Strategy 1: Pull pre-built image from registry (fast — seconds)
     log_info "Pulling pre-built telemt v${version}..."
-    if docker pull "${REGISTRY_IMAGE}:${version}" 2>/dev/null; then
-        docker tag "${REGISTRY_IMAGE}:${version}" "${DOCKER_IMAGE_BASE}:${version}"
+    if [ "$force" != "source" ] && docker pull "${REGISTRY_IMAGE}:${version}" 2>/dev/null; then
+        docker tag "${REGISTRY_IMAGE}:${version}" "${DOCKER_IMAGE_BASE}:${version}" || return 1
         docker tag "${DOCKER_IMAGE_BASE}:${version}" "${DOCKER_IMAGE_BASE}:latest" 2>/dev/null || true
         log_success "Pulled telemt v${version}"
         mkdir -p "$INSTALL_DIR"
@@ -1173,20 +1173,8 @@ build_telemt_image() {
         return 0
     fi
 
-    # Strategy 2: Pull latest from registry if exact version not found
-    if [ "$force" != "source" ]; then
-        log_info "Exact version not in registry, trying latest..."
-        if docker pull "${REGISTRY_IMAGE}:latest" 2>/dev/null; then
-            docker tag "${REGISTRY_IMAGE}:latest" "${DOCKER_IMAGE_BASE}:${version}"
-            docker tag "${DOCKER_IMAGE_BASE}:${version}" "${DOCKER_IMAGE_BASE}:latest" 2>/dev/null || true
-            log_success "Pulled telemt (latest)"
-            mkdir -p "$INSTALL_DIR"
-            echo "$version" > "${INSTALL_DIR}/.telemt_version"
-            return 0
-        fi
-    fi
-
-    # Strategy 3: Build from source (slow first time, cached after)
+    # Never relabel registry :latest as the requested version.
+    # If the exact tag is unavailable (or source was requested), build the pin.
     log_warn "Pre-built image not available, compiling from source..."
     log_info "Includes: Prometheus metrics, ME perf fixes, critical ME bug fixes"
 
@@ -1201,10 +1189,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends git && \
     rm -rf /var/lib/apt/lists/*
 RUN git clone "https://github.com/telemt/telemt.git" /build
 WORKDIR /build
-RUN git checkout "${TELEMT_COMMIT}"
+RUN git checkout --detach "${TELEMT_COMMIT}" && test "$(git rev-parse HEAD | cut -c1-7)" = "$(printf '%.7s' "${TELEMT_COMMIT}")"
 ENV CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_DEBUG=false
-RUN cargo build --release && \
-    strip target/release/telemt 2>/dev/null || true && \
+RUN cargo build --release --locked && \
+    (strip target/release/telemt 2>/dev/null || true) && \
     cp target/release/telemt /telemt
 
 FROM debian:bookworm-slim
@@ -1226,7 +1214,7 @@ DOCKERFILE_EOF
         mkdir -p "$INSTALL_DIR"
         echo "$version" > "${INSTALL_DIR}/.telemt_version"
     else
-        log_error "Source build failed — ensure Docker has enough memory (2GB+)"
+        log_error "Source build failed — check docker build logs above (ensure Docker has 2GB+ RAM and internet access)"
         rm -rf "$build_dir"
         return 1
     fi
@@ -4741,6 +4729,8 @@ _TUNE_WHITELIST=(
     "accept_permit_timeout_ms:server:^[0-9]+$"
     "prefer_ipv6:general:^(true|false)$"
     "fast_mode:general:^(true|false)$"
+    "middle_proxy_nat_ip:general:^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$"
+    "middle_proxy_nat_probe:general:^(true|false)$"
     "log_level:general:^(debug|verbose|normal|silent)$"
     "direct_relay_buffer_budget_max_bytes:general:^[0-9]+$"
     "conntrack_control:server:^(true|false)$"
@@ -4982,6 +4972,9 @@ _mtproxymax_completion() {
     # Subcommands
     [ "$cmd" = "resources" ] && [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "status clear set" -- "${cur}") )
     case "$cmd" in
+        traffic)
+            [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=( $(compgen -W "reset-all reset-global reset-users help" -- "${cur}") )
+            ;;
         secret)
             if [ "$COMP_CWORD" -eq 2 ]; then
                 COMPREPLY=( $(compgen -W "add remove list info rotate clone rename enable disable limits setlimit setlimits link qr note stats sort top search archive unarchive archives generate-links extend bulk-extend disable-expired export import reset-traffic tag untag tags logs quota-reset purge-disabled sub export-json rename-prefix" -- "${cur}") )
@@ -5235,7 +5228,7 @@ run_upload_test() {
     # 3. Live Traffic Upload vs Download Ratio Audit
     printf "  %-35s" "Live Ingress vs Egress metrics:"
     local _metrics
-    _metrics=$(fetch_metrics 2>/dev/null || true)
+    _metrics=$(_fetch_metrics 2>/dev/null || true)
     if [ -n "$_metrics" ]; then
         local up_bytes down_bytes
         up_bytes=$(echo "$_metrics" | awk '/^telemt_user_octets_from_client_total\{/{s+=$NF}END{printf "%.0f",s}')
@@ -6711,6 +6704,7 @@ run_traffic_reset_global() {
     if [ "$force" != "--force" ] && [ "$force" != "-y" ]; then
         echo -e "This will permanently reset the cumulative server-wide traffic counters."
         echo -e "Per-secret traffic and quotas will NOT be affected."
+        echo -e "${DIM}Tip: To reset per-user traffic counters, run: mtproxymax traffic reset-users (or reset-all)${NC}"
         echo -n -e "Are you sure you want to proceed? (y/N) "
         read -r confirm
         [[ "${confirm,,}" =~ ^y ]] || { log_error "Aborted."; return 0; }
@@ -6756,6 +6750,27 @@ run_traffic_reset_global() {
     
     audit_log "Global traffic reset to 0 (baseline: ${cur_in}|${cur_out})"
     log_success "Global traffic has been successfully reset!"
+}
+
+run_traffic_reset_all() {
+    local force="${1:-}"
+    check_root
+    load_settings
+    load_secrets
+
+    echo -e "\n  ── ⚠️ ${BOLD}Reset All Traffic Counters${NC} ──\n"
+    if [ "$force" != "--force" ] && [ "$force" != "-y" ]; then
+        echo -e "This will permanently reset BOTH server-wide and all per-user traffic counters."
+        echo -n -e "Are you sure you want to proceed? (y/N) "
+        read -r confirm
+        [[ "${confirm,,}" =~ ^y ]] || { log_error "Aborted."; return 0; }
+    fi
+
+    run_traffic_reset_global --force || return 1
+    secret_reset_traffic all || return 1
+
+    audit_log "All global and per-user traffic counters reset to 0"
+    log_success "All server-wide and per-user traffic counters have been successfully reset!"
 }
 
 run_guest() {
@@ -10414,7 +10429,10 @@ self_update() {
         log_success "Telemt engine is up to date (v${_current_ver})"
     else
         log_info "Engine update: v${_current_ver} -> v${_expected_ver}"
-        build_telemt_image true
+        if ! build_telemt_image true; then
+            log_error "Failed to obtain telemt engine v${_expected_ver}; keeping existing proxy running"
+            return 1
+        fi
         if is_proxy_running; then
             load_secrets
             restart_proxy_container
@@ -11980,13 +11998,23 @@ PYQ
 # not a URL the API can fetch itself.
 _tg_send_photo_file() {
     local chat="$1" file="$2" caption="${3:-}"
+    local parse_mode="${4:-}" label="${TELEGRAM_SERVER_LABEL:-MTProxyMax}"
+    local -a format=()
+    if [ "$parse_mode" = "Markdown" ]; then
+        label=$(_esc "$label")
+        label="${label//[/\\[}"
+        format=(--form-string "parse_mode=Markdown")
+    fi
     [ -s "$file" ] || return 1
-    curl -s --max-time 30 -X POST \
+    local response
+    response=$(curl -s --max-time 30 -X POST \
         -K <(printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$TELEGRAM_BOT_TOKEN") \
         -F "chat_id=${chat}" \
         -F "photo=@${file}" \
-        --form-string "caption=[$(_esc "${TELEGRAM_SERVER_LABEL:-MTProxyMax}")] ${caption}" \
-        --form-string "parse_mode=Markdown" >/dev/null 2>&1
+        --form-string "caption=[${label}] ${caption}" \
+        "${format[@]}" 2>/dev/null) || return 1
+    # HTTP 400/403 responses do not make curl fail. Check the Bot API result.
+    [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]
 }
 
 # "https://t.me/proxy?...", the one form of the link that is also a credential.
@@ -11996,19 +12024,24 @@ _proxy_link() {
 
 _send_qr() {
     local chat="$1" ip="$2" port="$3" secret="$4" caption="$5"
+    local parse_mode="${6:-}"
     local link png
     link=$(_proxy_link "$ip" "$port" "$secret")
     png=$(mktemp "${TMPDIR:-/tmp}/mtpx-qr.XXXXXX") || png=""
     if [ -n "$png" ] && _qr_png "$link" "$png"; then
-        _tg_send_photo_file "$chat" "$png" "$caption"
-        rm -f "$png" 2>/dev/null
-        return 0
+        if _tg_send_photo_file "$chat" "$png" "$caption" "$parse_mode"; then
+            rm -f "$png" 2>/dev/null
+            return 0
+        fi
     fi
     rm -f "$png" 2>/dev/null
-    # No renderer here. Send the tappable link rather than reaching for a remote
-    # one: the operator gets something usable, and the key stays on this host.
-    tg_send_to "$chat" "🔗 [Connect](${link})\n\n_Install \`qrencode\` (or \`python3-qrcode\`) for a scannable QR._"
-    return 1
+    # No renderer, or the upload failed. Keep a usable connection link without
+    # handing the credential to a third-party QR service.
+    # Plain text also works when the URL or server label contains Markdown.
+    local response
+    response=$(_tg_post_method sendMessage "chat_id=${chat}" \
+        "text=🔗 Connect: ${link}") || return 1
+    [[ "$(printf '%s' "$response" | tr -d '[:space:]')" == *'"ok":true'* ]]
 }
 
 # Send QR code image for a proxy secret (no text URL — avoids Telegram bot bans)
@@ -12020,7 +12053,7 @@ send_proxy_qr() {
 
 send_proxy_qr_to() {
     local target_cid="$1" ip="$2" port="$3" secret="$4" caption="${5:-Scan in Telegram to connect}"
-    _send_qr "$target_cid" "$ip" "$port" "$secret" "$caption"
+    _send_qr "$target_cid" "$ip" "$port" "$secret" "$caption" "${6:-}"
 }
 
 # Escape Markdown special chars in labels for Telegram
@@ -13504,6 +13537,7 @@ m=public
 m:h=public
 u:l=admin
 u:s=admin
+u:k=admin
 t=admin
 t:w=admin
 t:u=admin
@@ -14228,11 +14262,16 @@ _cb_render_confirm() {
         *) _CB_TOAST="Unknown action"; return 1 ;;
     esac
 
+    local callback_target="$label" cancel_data="u:s:${label}:${page}"
     # The global verbs are targetless. "_" is their placeholder, and it is
     # matched here rather than treated as a label so that a secret genuinely
     # named "_" is still a secret for enable/disable/rotate/remove.
     case "$verb" in
-        rotall|restart|update|lockdown) label="" ;;
+        rotall|restart|update|lockdown)
+            label=""
+            callback_target="${callback_target:-_}"
+            cancel_data="g"
+            ;;
     esac
     [ -n "$label" ] && ! _cb_secret_exists "$label" && { _CB_TOAST="Secret '$label' not found"; return 1; }
 
@@ -14254,7 +14293,7 @@ _cb_render_confirm() {
     esac
     local _msg="⚠️ *${pretty} $(_esc "$label")?*${_extra}"
     _kb_reset
-    _kb_row "✅ Yes, ${pretty,,}|c:${verb}:${label}" "❌ Cancel|u:s:${label}:${page}"
+    _kb_row "✅ Yes, ${pretty,,}|c:${verb}:${callback_target}" "❌ Cancel|${cancel_data}"
     _cb_edit "$_msg" "$(_kb_json)"
 }
 
@@ -14737,8 +14776,15 @@ _cb_send_link() {
     else
         _fs="dd${_secret}"
     fi
-    _CB_TOAST="Link sent"
-    send_proxy_qr_to "$_CB_CHAT" "$_ip" "${PROXY_PORT}" "$_fs"
+    local _caption
+    _caption="🔗 [Connect]($(_proxy_link "$_ip" "${PROXY_PORT}" "$_fs"))"
+    if send_proxy_qr_to "$_CB_CHAT" "$_ip" "${PROXY_PORT}" "$_fs" "$_caption" Markdown; then
+        _CB_TOAST="Link sent"
+    else
+        _CB_TOAST="Could not send the link. Please retry."
+        _CB_ALERT="true"
+        return 1
+    fi
 }
 
 # The standard button bar attached to ordinary command replies. Inline buttons
@@ -18891,33 +18937,62 @@ cli_main() {
 
         traffic)
             local subcmd="${1:-}"
-            if [ "$subcmd" = "reset-global" ]; then
-                shift
-                run_traffic_reset_global "$@"
-            else
-                load_settings
-                load_secrets
-            echo ""
-            draw_header "TRAFFIC"
-            local t_in t_out conns
-            read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats)"
-            # Batch-load all user stats
-            _load_all_cumulative_user_stats 2>/dev/null
-            echo ""
-            echo -e "  ${BOLD}Total:${NC} ${SYM_DOWN} $(format_bytes "$t_in")  ${SYM_UP} $(format_bytes "$t_out")  ${BOLD}Connections:${NC} ${conns}"
-            echo ""
+            case "$subcmd" in
+                reset-global)
+                    shift
+                    run_traffic_reset_global "$@"
+                    ;;
+                reset-all)
+                    shift
+                    run_traffic_reset_all "$@"
+                    ;;
+                reset-users)
+                    shift
+                    check_root
+                    load_settings
+                    load_secrets
+                    secret_reset_traffic all "$@"
+                    ;;
+                help|--help|-h)
+                    echo ""
+                    echo -e "  ${BOLD}Usage:${NC} mtproxymax traffic [subcommand]"
+                    echo ""
+                    echo "  Subcommands:"
+                    echo "    (none)         Show server-wide total and per-user traffic breakdown"
+                    echo "    reset-all      Reset BOTH server-wide total and all per-user traffic counters"
+                    echo "    reset-global   Reset server-wide total counter only (leaves user quotas intact)"
+                    echo "    reset-users    Reset all per-user traffic counters (alias for secret reset-traffic all)"
+                    echo ""
+                    ;;
+                "")
+                    load_settings
+                    load_secrets
+                    echo ""
+                    draw_header "TRAFFIC"
+                    local t_in t_out conns
+                    read -r t_in t_out conns <<< "$(get_cumulative_proxy_stats)"
+                    # Batch-load all user stats
+                    _load_all_cumulative_user_stats 2>/dev/null
+                    echo ""
+                    echo -e "  ${BOLD}Total:${NC} ${SYM_DOWN} $(format_bytes "$t_in")  ${SYM_UP} $(format_bytes "$t_out")  ${BOLD}Connections:${NC} ${conns}"
+                    echo ""
 
-            # Per-user breakdown
-            for i in "${!SECRETS_LABELS[@]}"; do
-                [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
-                local label="${SECRETS_LABELS[$i]}"
-                local u_in=${_batch_cum_in["$label"]:-0}
-                local u_out=${_batch_cum_out["$label"]:-0}
-                local u_conns=${_batch_cum_conns["$label"]:-0}
-                echo -e "  ${GREEN}${SYM_OK}${NC} ${BOLD}${label}${NC}: ${SYM_DOWN} $(format_bytes "$u_in")  ${SYM_UP} $(format_bytes "$u_out")  conns: ${u_conns}"
-            done
-            echo ""
-            fi
+                    # Per-user breakdown
+                    for i in "${!SECRETS_LABELS[@]}"; do
+                        [ "${SECRETS_ENABLED[$i]}" = "true" ] || continue
+                        local label="${SECRETS_LABELS[$i]}"
+                        local u_in=${_batch_cum_in["$label"]:-0}
+                        local u_out=${_batch_cum_out["$label"]:-0}
+                        local u_conns=${_batch_cum_conns["$label"]:-0}
+                        echo -e "  ${GREEN}${SYM_OK}${NC} ${BOLD}${label}${NC}: ${SYM_DOWN} $(format_bytes "$u_in")  ${SYM_UP} $(format_bytes "$u_out")  conns: ${u_conns}"
+                    done
+                    echo ""
+                    ;;
+                *)
+                    log_error "Unknown traffic subcommand '$subcmd'. Run: mtproxymax traffic help"
+                    return 1
+                    ;;
+            esac
             ;;
 
         connections)
@@ -19251,7 +19326,10 @@ cli_main() {
             check_root
             load_settings
             log_info "Force-rebuilding telemt engine from source (commit ${TELEMT_COMMIT})..."
-            build_telemt_image source
+            if ! build_telemt_image source; then
+                log_error "Failed to build telemt engine from source; keeping existing proxy running"
+                return 1
+            fi
             if is_proxy_running; then
                 load_secrets
                 restart_proxy_container
@@ -19286,7 +19364,10 @@ cli_main() {
                     if [[ "$confirm" =~ ^[nN] ]]; then
                         return 0
                     fi
-                    build_telemt_image true
+                    if ! build_telemt_image true; then
+                        log_error "Failed to rebuild telemt engine; keeping existing proxy running"
+                        return 1
+                    fi
                     if is_proxy_running; then
                         load_secrets
                         restart_proxy_container
@@ -21441,7 +21522,10 @@ show_engine_menu() {
                 if [[ "$confirm" =~ ^[nN] ]]; then
                     press_any_key; continue
                 fi
-                build_telemt_image true
+                if ! build_telemt_image true; then
+                    log_error "Failed to rebuild telemt engine; keeping existing proxy running"
+                    press_any_key; continue
+                fi
                 if is_proxy_running; then
                     load_secrets
                     restart_proxy_container || true

@@ -496,6 +496,12 @@ The bot records rolling traffic samples under
 uses them for the analytics view and the periodic report. Samples are stored as
 **deltas**, so an engine restart or a traffic reset cannot corrupt a window.
 
+History is separate from cumulative traffic totals: recording starts when the
+history sampler is enabled and cannot reconstruct earlier daily usage from a
+total. If all available samples are less than 24 hours old, the 24-hour, 7-day,
+and 30-day windows can show the same traffic. A full 30-day window requires
+`TELEGRAM_HISTORY_RETENTION_DAYS=30` (or higher) and 30 days of collected samples.
+
 ```bash
 mtproxymax telegram history status   # sample counts, date range, retention
 mtproxymax telegram history prune    # apply retention now
@@ -892,8 +898,13 @@ mtproxymax secret quota-reset alice 1          # Reset on the 1st
 mtproxymax secret quota-reset bob 15           # Reset on the 15th
 mtproxymax secret quota-reset alice off        # Disable
 
-# Reset the independent server-wide total (does not change user quotas)
-mtproxymax traffic reset-global
+# Reset traffic counters
+mtproxymax traffic reset-all -y                 # Reset BOTH server-wide total and all user counters
+mtproxymax traffic reset-users                  # Reset all per-user traffic counters (alias for secret reset-traffic all)
+mtproxymax traffic reset-global                 # Reset independent server-wide total counter only
+
+# Daily resource consumption monitoring via cron:
+# 0 0 * * * /opt/mtproxymax/mtproxymax traffic reset-all -y >/dev/null 2>&1
 
 # Global auto-rotate — rotates secrets older than N days
 mtproxymax auto-rotate 90                      # Rotate every 90 days
@@ -973,6 +984,31 @@ mtproxymax tune clear all                  # Revert all
 ```
 
 Whitelisted params are regex-validated on input. Invalid values are rejected. Also available in **TUI: Settings > [n] Engine tuning**.
+
+#### Middle-End NAT address with policy routing
+
+If Telegram traffic leaves through a VPN gateway while ordinary IP discovery uses
+the server's WAN, ME key derivation may use the wrong public address. Persist the
+actual IPv4 egress address and disable probing through the existing tuning commands:
+
+```bash
+mtproxymax tune set middle_proxy_nat_ip 203.0.113.10
+mtproxymax tune set middle_proxy_nat_probe false
+```
+
+Replace the example with the public IPv4 address seen by Telegram. These overrides
+are saved in `/opt/mtproxymax/tunings.conf` and reapplied when primary or additional
+instance configs are generated. Each command can restart the running proxy. NAT
+must also preserve the source TCP port for a direct ME connection; an IP override
+alone cannot repair port translation or an unreachable route. With a compatible
+SOCKS upstream, a valid public `BND.ADDR/BND.PORT` tuple supplies the ME endpoint.
+
+Restore automatic engine behavior with:
+
+```bash
+mtproxymax tune clear middle_proxy_nat_ip
+mtproxymax tune clear middle_proxy_nat_probe
+```
 
 ---
 
@@ -1514,7 +1550,10 @@ mtproxymax tui-theme [theme]            # Switch TUI color themes (dark, matrix,
 <summary><b>Monitoring</b></summary>
 
 ```bash
-mtproxymax traffic                      # Per-user traffic breakdown
+mtproxymax traffic                      # Per-user traffic breakdown and server total
+mtproxymax traffic reset-all [-y]       # Reset both server-wide total and all user counters
+mtproxymax traffic reset-users          # Reset all per-user traffic counters
+mtproxymax traffic reset-global [-y]    # Reset server-wide total counter only
 mtproxymax connections                  # Live active connections per user
 mtproxymax metrics                      # Engine metrics dashboard
 mtproxymax metrics live [seconds]       # Auto-refresh metrics (default: 5s)
@@ -1590,9 +1629,24 @@ mtproxymax update                       # Check for script + engine updates
 
 ## 📋 Changelog
 
-### v1.4.2-LTS — Telemt Engine 3.5.9, Self-Healing Resilience & Enterprise Hardening
+### v1.4.2-LTS — Telemt Engine 3.5.17, Self-Healing Resilience & Enterprise Hardening
 
-- **Telemt Engine 3.5.9 (`e3f62db`):** Upgraded core Rust proxy engine to 3.5.9 ("Kostenfaktor") and 3.5.8 ("Kanzlersturz"):
+- **Telemt Engine 3.5.17 Upgrade & Enhanced JSON API ([telemt #970](https://github.com/telemt/telemt/pull/970)):**
+  - Upgraded core Rust proxy engine to **3.5.17** (`66708d2`), standardizing on the clean short tag layout (`3.5.17-66708d2`).
+  - Added JSON API capabilities and configuration schema discovery, dry-run validation with change preview and runtime guards, desired vs. effective state reporting, scoped DNS override management, access policy management with source deny rules, and cross-generation cache race fixes in observability settings.
+- **Upload Diagnostic Ingress/Egress Metrics ([#163](https://github.com/SamNet-dev/MTProxyMax/issues/163)):** Fixed function call resolution in `mtproxymax upload-test` (`_fetch_metrics`), restoring live ingress vs. egress ratio audits and eliminating false "metrics offline" reports.
+- **Traffic Reset & Daily Monitoring Aliases ([#159](https://github.com/SamNet-dev/MTProxyMax/issues/159)):** Added `mtproxymax traffic reset-all` and `mtproxymax traffic reset-users` (plus `mtproxymax traffic help`) to allow resetting both global and per-user traffic counters in one step for daily consumption monitoring.
+- **Persistent Middle-End NAT Overrides ([#158](https://github.com/SamNet-dev/MTProxyMax/pull/158)):** Added `middle_proxy_nat_ip` and `middle_proxy_nat_probe` to `mtproxymax tune` to persist public IPv4 egress address overrides for policy-routed networks (e.g. WireGuard/MikroTik) across config regenerations.
+- **Telemt Engine 3.5.16 Upgrade & Resilience ([#162](https://github.com/SamNet-dev/MTProxyMax/issues/162), [#165](https://github.com/SamNet-dev/MTProxyMax/pull/165)):**
+  - Upgraded core Rust proxy engine to **3.5.16** (`84e5b82`), adding retry jitter (`X-Telemt-Retry-After-Ms`), RPC ping-pong latency validation, resolving stalled ME relays by observing child task completion (#879), dual-stack metrics allowlist matching (#849), and bounded opt-in wildcard host routing.
+  - Resolved Dockerfile source compilation failure (`/bin/sh: Bad substitution`) by using POSIX `printf '%.7s'` for commit checkout validation under Debian `dash`.
+  - Hardened update and rebuild workflows to safely preserve running proxy containers if image acquisition or compilation fails.
+- **Telemt Engine 3.5.14 & Build Hardening ([#157](https://github.com/SamNet-dev/MTProxyMax/pull/157)):**
+  - Upgraded core Rust proxy engine to **3.5.14** (`9d5b896bb695c55e2905b82f276da84e45a0a2ec`), resolving Middle-End pool convergence failures and writer starvation under egress tunnels (#949), with autonomous conntrack recovery on absent iptables-nft chains (3.5.11) and replay-safe streaming downlink (3.5.13).
+  - Eliminated unsafe `:latest` registry relabeling in `build_telemt_image()`, ensuring missing prebuilt tags compile from source instead of mislabeling old cached binaries.
+  - Hardened Dockerfile compilation pipelines with exact SHA verification, `--locked` cargo builds, and operator precedence fixes in binary stripping.
+  - Added unit test suite `tests/test_engine_image.sh`.
+- **Telemt Engine 3.5.9 & 3.5.8 Features:**
   - **Multi-call Firewall Binary Support (PR #933 on telemt):** Preserved `argv[0]` when executing system helpers (`iptables`, `ip6tables`, `iptables-restore`, `ip6tables-restore`), resolving firewall command dispatch failures on systems where firewall binaries are symlinked to `xtables-nft-multi` or `xtables-legacy-multi`.
   - **Transactional Conntrack Reconciler:** Process-owned firewall state manager with automatic rollback on transition errors.
   - **Fenced Middle-End Lifecycle:** Generation fences preventing credential leaks across cutovers, transactional writer refresh, and hardswap publication tracking.

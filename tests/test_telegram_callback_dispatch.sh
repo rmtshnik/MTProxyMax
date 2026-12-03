@@ -103,6 +103,9 @@ load_tg_settings() { :; }
 is_running() { return 1; }
 log_warn() { :; }
 get_cached_ip() { echo "203.0.113.9"; }
+domain_to_hex() { echo "636c6f7564666c6172652e636f6d"; }
+_proxy_link() { printf 'https://t.me/proxy?server=%s&port=%s&secret=%s' "$1" "$2" "$3"; }
+send_proxy_qr_to() { printf '%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5" >> "$SENDS"; }
 _tg_metrics_raw() { printf ''; }
 
 cat > "$INSTALL_DIR/mtproxymax" <<'EOS'
@@ -124,6 +127,25 @@ audit_now() { cat "$AUDIT_LOG" 2>/dev/null || printf ''; }
 reset_audit() { : > "$AUDIT_LOG"; }
 
 echo "Telegram callback dispatcher tests"
+
+# Exercise the button through the real capability gate, not just its helper.
+PROXY_PORT=443
+PROXY_DOMAIN="cloudflare.com"
+MASKING_ENABLED=true
+for _role in superadmin; do
+    run_cb "$_role" 111 "u:k:alice"
+    assert_contains "$_role Links button sends a QR" "111|203.0.113.9|443|" "$(cat "$SENDS")"
+    assert_contains "$_role Links button includes the connection URL" "https://t.me/proxy?server=203.0.113.9&port=443&secret=ee" "$(cat "$SENDS")"
+    assert_contains "$_role Links button confirms delivery" "Link sent" "$(cat "$ANSWERS")"
+done
+run_cb reseller 333 "u:k:alice"
+assert_eq "reseller cannot retrieve another user's link" "" "$(cat "$SENDS")"
+assert_contains "reseller link request is denied" "Permission denied" "$(cat "$ANSWERS")"
+run_cb admin 444 "u:k:alice"
+assert_eq "unknown admin role cannot retrieve a link" "" "$(cat "$SENDS")"
+assert_contains "unknown admin role is denied" "Permission denied" "$(cat "$ANSWERS")"
+run_cb none 999 "u:k:alice"
+assert_eq "unauthenticated user cannot retrieve a link" "" "$(cat "$SENDS")"
 
 # ── Every path answers the callback exactly once ─────────────────────────────
 # Without this the client spins forever, so it must hold on denial, error and
@@ -249,7 +271,7 @@ cap_leaks() {
             # CLI verb (secret setlimit / extend / quota-reset / template apply),
             # and none of them is reachable by a reseller, whose only surface
             # stays the voucher commands.
-            u:m|u:t|e|e:q|e:c|e:i|e:x|e:r|e:n|e:a|e:t|e:z|\
+            u:k|u:m|u:t|e|e:q|e:c|e:i|e:x|e:r|e:n|e:a|e:t|e:z|\
             c:setq|c:setc|c:seti|c:setx|c:setr|c:tpl)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             # The server console and the template section: read-mostly views
@@ -273,6 +295,37 @@ assert_eq "capability table matches _process_cmd's gates" "" "$(cap_leaks)"
 # dispatcher would fail open on an unclassified action.
 assert_contains "capability table covers a:disable" "a:disable=admin" "$TG_CB_CAPS"
 assert_contains "capability table covers c:remove"  "c:remove=superadmin" "$TG_CB_CAPS"
+
+# Exercise the payload actually emitted by each global confirmation rather
+# than constructing a valid c: payload by hand. Empty fields fail _cb_dec.
+for _spec in restart:_ update:_ rotall:_ lockdown:on lockdown:off; do
+    _verb="${_spec%%:*}"; _target="${_spec#*:}"
+    run_cb superadmin 111 "a:${_spec}"
+    assert_eq "global prompt ${_spec} does not execute" "" "$(cat "$CALLS")"
+    _confirm=$(sed -n 's/.*"callback_data":"\(c:[^"]*\)".*/\1/p' "$EDITS")
+    assert_eq "global prompt preserves target ${_spec}" "c:${_spec}" "$_confirm"
+    _cb_dec "$_confirm"
+    assert_eq "global confirmation ${_spec} decodes" 0 "$?"
+    assert_contains "global cancel returns to tools ${_spec}" '"callback_data":"g"' "$(cat "$EDITS")"
+
+    case "$_verb" in
+        restart) _expected="restart" ;;
+        update) _expected="update" ;;
+        rotall) _expected="secret rotate --all" ;;
+        lockdown) _expected="lockdown ${_target}" ;;
+    esac
+    run_cb superadmin 111 "$_confirm"
+    assert_eq "rendered global confirmation executes ${_spec}" "$_expected" "$(cat "$CALLS")"
+    assert_eq "rendered global confirmation answered once ${_spec}" 1 "$(wc -l < "$ANSWERS" | tr -d ' ')"
+
+    run_cb reseller 333 "$_confirm"
+    assert_eq "rendered global confirmation denies reseller ${_spec}" "" "$(cat "$CALLS")"
+    assert_contains "global denial is visible ${_spec}" "Permission denied" "$(cat "$ANSWERS")"
+
+    run_cb superadmin 111 "g"
+    assert_eq "global cancel does not execute ${_spec}" "" "$(cat "$CALLS")"
+    assert_eq "global cancel renders tools ${_spec}" 1 "$(grep -c '^edit|' "$EDITS")"
+done
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
