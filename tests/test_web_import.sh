@@ -178,6 +178,22 @@ generate_telemt_config
 [[ "$(cli_main web info web-test)" == 'web-test||0|true|0|0|0|0||' ]]
 echo '  PASS  WEB quotas, IP limits and expiry survive regeneration, reject invalid values and can be cleared'
 
+cli_main web add web-new
+link=$(cli_main web link web-new)
+[[ "$link" == 'tg://webproxy?server=proxy.example.com%2Ftelegram%2Fweb&secret='* ]]
+generate_telemt_config
+[[ "$(cli_main web link web-new)" == "$link" ]]
+if cli_main secret add web-new "$native_key" >/dev/null 2>&1; then
+    echo 'Native user creation unexpectedly claimed the new WEB name' >&2
+    exit 1
+fi
+if cli_main web add web-new >/dev/null 2>&1; then
+    echo 'Adding an existing WEB user unexpectedly succeeded' >&2
+    exit 1
+fi
+[[ "$(cli_main web link web-new)" == "$link" ]]
+echo '  PASS  new WEB profiles retain their path links across regeneration and cannot be overwritten by duplicates'
+
 # A conflicting primary render or a corrupt snapshot must leave the live config readable.
 cp "$config" "$test_dir/active.toml"
 cp "$SECRETS_FILE" "$test_dir/secrets.before"
