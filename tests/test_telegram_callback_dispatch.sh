@@ -76,9 +76,11 @@ FNS="$TEST_TMPDIR/daemon-fns.sh"
 for _fn in _tg_security_log _cb_label_ok _cb_enc _cb_dec; do
     awk "/^${_fn}\\(\\)/,/^}\$/" "$DAEMON" >> "$FNS"
 done
+awk '/^_esc\(\)/' "$DAEMON" >> "$FNS"
 # The menu block is delimited by markers so the test exercises exactly what
 # ships rather than a copy that can silently drift.
 awk '/^# >>> TG_MENU_BEGIN$/,/^# <<< TG_MENU_END$/' "$DAEMON" >> "$FNS"
+awk '/^# >>> TG_PENDING_BEGIN$/,/^# <<< TG_PENDING_END$/' "$DAEMON" >> "$FNS"
 assert_eq "dispatcher extraction is valid bash" 0 \
     "$(bash -n "$FNS" 2>/dev/null; echo $?)"
 assert_eq "menu block was found in the daemon" 1 \
@@ -98,16 +100,28 @@ tg_answer_cb() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$ANSWERS"; }
 tg_edit() { printf 'edit|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" >> "$EDITS"; }
 tg_edit_markup() { printf 'markup|%s|%s|%s\n' "$1" "$2" "$3" >> "$EDITS"; }
 tg_send_to() { printf '%s|%s\n' "$1" "$2" >> "$SENDS"; }
+tg_send_to_kb() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$SENDS"; }
 tg_send() { printf 'admin|%s\n' "$*" >> "$SENDS"; }
+_tg_post_method() { printf '%s\n' "$*" >> "$SENDS"; printf '{"ok": true}\n'; }
 load_tg_settings() { :; }
 is_running() { return 1; }
 log_warn() { :; }
 get_cached_ip() { echo "203.0.113.9"; }
+domain_to_hex() { echo "636c6f7564666c6172652e636f6d"; }
+_proxy_link() { printf 'https://t.me/proxy?server=%s&port=%s&secret=%s' "$1" "$2" "$3"; }
+send_proxy_qr_to() { printf '%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5" >> "$SENDS"; }
+_send_link_qr_photo() { printf 'QR|%s|%s\n' "$1" "$2" >> "$SENDS"; }
 _tg_metrics_raw() { printf ''; }
 
 cat > "$INSTALL_DIR/mtproxymax" <<'EOS'
-#!/bin/bash
+#!/bin/sh
 printf '%s\n' "$*" >> "$MTPX_CALLS"
+case "$*" in
+    'web users') printf 'web-test|enabled\n' ;;
+    'web info web-test') printf 'web-test||0|true|0|3|5368709120|2032-05-01T23:59:59Z||\n' ;;
+    'web link web-test') printf 'tg://webproxy?server=example.com\n' ;;
+    'web disable web-test') [ "${MTPX_WEB_FAIL:-false}" = false ] || exit 1 ;;
+esac
 exit 0
 EOS
 chmod +x "$INSTALL_DIR/mtproxymax"
@@ -124,6 +138,92 @@ audit_now() { cat "$AUDIT_LOG" 2>/dev/null || printf ''; }
 reset_audit() { : > "$AUDIT_LOG"; }
 
 echo "Telegram callback dispatcher tests"
+
+# Exercise the button through the real capability gate, not just its helper.
+PROXY_PORT=443
+PROXY_DOMAIN="cloudflare.com"
+MASKING_ENABLED=true
+for _role in superadmin; do
+    run_cb "$_role" 111 "u:k:alice"
+    assert_contains "$_role Links button sends a QR" "111|203.0.113.9|443|" "$(cat "$SENDS")"
+    assert_contains "$_role Links button includes the connection URL" "https://t.me/proxy?server=203.0.113.9&port=443&secret=ee" "$(cat "$SENDS")"
+    assert_contains "$_role Links button confirms delivery" "Link sent" "$(cat "$ANSWERS")"
+done
+run_cb reseller 333 "u:k:alice"
+assert_eq "reseller cannot retrieve another user's link" "" "$(cat "$SENDS")"
+assert_contains "reseller link request is denied" "Permission denied" "$(cat "$ANSWERS")"
+run_cb admin 444 "u:k:alice"
+assert_eq "unknown admin role cannot retrieve a link" "" "$(cat "$SENDS")"
+assert_contains "unknown admin role is denied" "Permission denied" "$(cat "$ANSWERS")"
+run_cb none 999 "u:k:alice"
+assert_eq "unauthenticated user cannot retrieve a link" "" "$(cat "$SENDS")"
+
+run_cb superadmin 111 'w:l:0'
+assert_contains 'WEB list shows the configured user' 'web-test · enabled' "$(cat "$EDITS")"
+assert_contains 'WEB user opens its detail card' 'w:s:web-test:0' "$(cat "$EDITS")"
+assert_contains 'WEB list offers user creation' 'w:a' "$(cat "$EDITS")"
+run_cb superadmin 111 'u:l:0'
+assert_contains 'shared Users menu offers WEB' 'w:l:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:k:web-test'
+assert_contains 'WEB link goes to the requesting chat' 'chat_id=111' "$(cat "$SENDS")"
+assert_contains 'WEB link is sent as a copyable URI' 'tg://webproxy?server=example.com' "$(cat "$SENDS")"
+assert_contains 'WEB QR encodes the same URI and is sent only to the requesting chat' 'QR|111|tg://webproxy?server=example.com' "$(cat "$SENDS")"
+run_cb superadmin 111 'w:ask-rotate:web-test:0'
+assert_contains 'WEB rotation has a confirmation step' 'w:rotate:web-test:0' "$(cat "$EDITS")"
+assert_eq 'opening rotation confirmation does not change the key' '' "$(cat "$CALLS")"
+run_cb superadmin 111 'w:rotate:web-test:0'
+assert_contains 'confirmed rotation calls the WEB manager' 'web rotate web-test' "$(cat "$CALLS")"
+assert_contains 'rotation delivers a new link' 'web link web-test' "$(cat "$CALLS")"
+run_cb superadmin 111 'w:ask-remove:web-test:0'
+assert_contains 'WEB removal has a confirmation step' 'w:remove:web-test:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:remove:web-test:0'
+assert_contains 'confirmed removal calls the WEB manager' 'web remove web-test' "$(cat "$CALLS")"
+run_cb reseller 333 'w:remove:web-test:0'
+assert_eq 'a reseller cannot delete WEB profiles' '' "$(cat "$CALLS")"
+run_cb reseller 333 'w:k:web-test'
+assert_eq 'resellers cannot read WEB links' '' "$(cat "$SENDS")"
+run_cb superadmin 111 'w:a'
+assert_contains 'adding a WEB user prompts for its username' 'Enter a username' "$(cat "$SENDS")"
+_tg_pending_try 111 'web-test example.com'
+assert_contains 'the prompt passes the username and domain to the manager' 'web add web-test example.com' "$(cat "$CALLS")"
+assert_contains 'the bot issues the link after creating the user' 'tg://webproxy?server=example.com' "$(cat "$SENDS")"
+run_cb superadmin 111 'w:s:web-test:0'
+assert_contains 'WEB card offers traffic history' 'w:t:web-test:0' "$(cat "$EDITS")"
+assert_contains 'WEB card shows configured IP limit' 'Max IPs: 3' "$(cat "$EDITS")"
+assert_contains 'WEB card offers disable confirmation' 'w:ask-disable:web-test:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:m:web-test:0'
+assert_contains 'WEB manage card offers expiry' 'w:x:web-test:0' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:q:web-test:0'
+assert_contains 'WEB quota picker offers native-style presets' 'w:setq:web-test:5G' "$(cat "$EDITS")"
+run_cb superadmin 111 'w:setq:web-test:5G'
+assert_contains 'WEB quota is routed through the WEB manager' 'web setlimit web-test quota 5G' "$(cat "$CALLS")"
+run_cb reseller 333 'w:seti:web-test:3'
+assert_eq 'resellers cannot change WEB limits' '' "$(cat "$CALLS")"
+_tg_pending_set 111 web-ips web-test
+ROLE_TO_RETURN=reseller
+_tg_pending_try 111 3
+assert_eq 'a pending WEB limit rechecks privileges before applying' '' "$(cat "$CALLS")"
+run_cb superadmin 111 'w:ask-disable:web-test:0'
+assert_contains 'confirmation targets the selected WEB user' 'w:disable:web-test:0' "$(cat "$EDITS")"
+assert_eq 'opening confirmation never mutates access' '' "$(cat "$CALLS")"
+run_cb superadmin 111 'w:disable:web-test:0'
+assert_contains 'a private superadmin can revoke WEB access' 'web disable web-test' "$(cat "$CALLS")"
+assert_contains 'the bot reports a requested reload' 'Telemt reload requested' "$(cat "$ANSWERS")"
+run_cb superadmin 111 'w:enable:web-test:0'
+assert_contains 'a private superadmin can restore WEB access' 'web enable web-test' "$(cat "$CALLS")"
+
+export MTPX_WEB_FAIL=true
+run_cb superadmin 111 'w:disable:web-test:0'
+assert_contains 'WEB command failure is shown' 'WEB access change failed' "$(cat "$ANSWERS")"
+unset MTPX_WEB_FAIL
+run_cb superadmin -111 'w:disable:web-test:0'
+assert_contains 'WEB access requires a private chat' 'private chat' "$(cat "$ANSWERS")"
+assert_eq 'a group can never change WEB access' '' "$(cat "$CALLS")"
+run_cb reseller 333 'w:disable:web-test:0'
+assert_contains 'resellers cannot manage WEB access' 'Permission denied' "$(cat "$ANSWERS")"
+assert_eq 'a reseller can never change WEB access' '' "$(cat "$CALLS")"
+run_cb none 999 'w:l:0'
+assert_eq 'unauthenticated chats cannot enumerate WEB users' '' "$(cat "$CALLS")"
 
 # ── Every path answers the callback exactly once ─────────────────────────────
 # Without this the client spins forever, so it must hold on denial, error and
@@ -241,7 +341,7 @@ cap_leaks() {
         case "$key" in
             # Destructive verbs must be superadmin because _process_cmd
             # re-checks superadmin inside /mp_remove.
-            a:remove|c:remove)
+            a:remove|c:remove|w)
                 [ "$cap" = "superadmin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             a:enable|a:disable|a:rotate|c:enable|c:disable|c:rotate|u:l|u:s|t|t:w|t:u|y|y:e|s)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
@@ -249,12 +349,12 @@ cap_leaks() {
             # CLI verb (secret setlimit / extend / quota-reset / template apply),
             # and none of them is reachable by a reseller, whose only surface
             # stays the voucher commands.
-            u:m|u:t|e|e:q|e:c|e:i|e:x|e:r|e:n|e:a|e:t|e:z|\
+            u:k|u:m|u:t|e|e:q|e:c|e:i|e:x|e:r|e:n|e:a|e:t|e:z|\
             c:setq|c:setc|c:seti|c:setx|c:setr|c:tpl)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             # The server console and the template section: read-mostly views
             # mirroring admin-tier CLI verbs.
-            y:d|y:p|y:f|y:v|y:u|g|g:a|g:b|k|k:e|k:p|k:a|k:s|k:d|k:n)
+            y:d|y:p|y:f|y:v|y:u|g|g:a|g:b|k|k:e|k:p|k:a|k:s|k:d|k:n|c:tplset|c:tplnew|a:tpldel|c:tpldel)
                 [ "$cap" = "admin" ] || { printf '%s=%s\n' "$key" "$cap"; } ;;
             # The four verbs _process_cmd re-checks superadmin for inline:
             # /mp_remove, /mp_restart, /mp_update, /mp_lockdown.
@@ -273,6 +373,37 @@ assert_eq "capability table matches _process_cmd's gates" "" "$(cap_leaks)"
 # dispatcher would fail open on an unclassified action.
 assert_contains "capability table covers a:disable" "a:disable=admin" "$TG_CB_CAPS"
 assert_contains "capability table covers c:remove"  "c:remove=superadmin" "$TG_CB_CAPS"
+
+# Exercise the payload actually emitted by each global confirmation rather
+# than constructing a valid c: payload by hand. Empty fields fail _cb_dec.
+for _spec in restart:_ update:_ rotall:_ lockdown:on lockdown:off; do
+    _verb="${_spec%%:*}"; _target="${_spec#*:}"
+    run_cb superadmin 111 "a:${_spec}"
+    assert_eq "global prompt ${_spec} does not execute" "" "$(cat "$CALLS")"
+    _confirm=$(sed -n 's/.*"callback_data":"\(c:[^"]*\)".*/\1/p' "$EDITS")
+    assert_eq "global prompt preserves target ${_spec}" "c:${_spec}" "$_confirm"
+    _cb_dec "$_confirm"
+    assert_eq "global confirmation ${_spec} decodes" 0 "$?"
+    assert_contains "global cancel returns to tools ${_spec}" '"callback_data":"g"' "$(cat "$EDITS")"
+
+    case "$_verb" in
+        restart) _expected="restart" ;;
+        update) _expected="update" ;;
+        rotall) _expected="secret rotate --all" ;;
+        lockdown) _expected="lockdown ${_target}" ;;
+    esac
+    run_cb superadmin 111 "$_confirm"
+    assert_eq "rendered global confirmation executes ${_spec}" "$_expected" "$(cat "$CALLS")"
+    assert_eq "rendered global confirmation answered once ${_spec}" 1 "$(wc -l < "$ANSWERS" | tr -d ' ')"
+
+    run_cb reseller 333 "$_confirm"
+    assert_eq "rendered global confirmation denies reseller ${_spec}" "" "$(cat "$CALLS")"
+    assert_contains "global denial is visible ${_spec}" "Permission denied" "$(cat "$ANSWERS")"
+
+    run_cb superadmin 111 "g"
+    assert_eq "global cancel does not execute ${_spec}" "" "$(cat "$CALLS")"
+    assert_eq "global cancel renders tools ${_spec}" 1 "$(grep -c '^edit|' "$EDITS")"
+done
 
 printf '\n%d tests, %d failures\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
