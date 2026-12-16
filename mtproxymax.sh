@@ -13847,25 +13847,21 @@ load_tg_settings() {
     done < "$SETTINGS_FILE"
 }
 
-# IP cache (refreshed every 5 minutes)
+# Refresh in the daemon process so callers can read the cache in subshells.
 _TG_IP_CACHE=""
-_TG_IP_CACHE_AGE=0
-get_cached_ip() {
-    # Return custom IP if configured
-    if [ -n "${CUSTOM_IP}" ]; then
-        echo "${CUSTOM_IP}"; return 0
-    fi
-    local now; now=$(date +%s)
-    if [ -n "$_TG_IP_CACHE" ] && [ $(( now - _TG_IP_CACHE_AGE )) -lt 300 ]; then
-        echo "$_TG_IP_CACHE"; return 0
-    fi
-    local ip
-    ip=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null || echo "")
-    if [ -n "$ip" ]; then
+_TG_IP_LAST_ATTEMPT=0
+_tg_refresh_ip_cache() {
+    local now="$1" ip
+    [ -z "${CUSTOM_IP:-}" ] || return 0
+    [ "$((now - _TG_IP_LAST_ATTEMPT))" -ge 300 ] || return 0
+    _TG_IP_LAST_ATTEMPT=$now
+    if ip=$(curl -fs --max-time 3 https://api.ipify.org 2>/dev/null) && [ -n "$ip" ]; then
         _TG_IP_CACHE="$ip"
-        _TG_IP_CACHE_AGE=$now
     fi
-    echo "$ip"
+}
+
+get_cached_ip() {
+    printf '%s\n' "${CUSTOM_IP:-$_TG_IP_CACHE}"
 }
 
 # Minimal Telegram send (process substitution avoids temp files, keeps token out of process list)
@@ -17710,6 +17706,9 @@ while true; do
     _report_interval=$(( ${TELEGRAM_INTERVAL:-6} * 3600 ))
     # Update traffic counters every 60 seconds (always, even if bot is disabled)
     _now=$(date +%s)
+    if [ "$TELEGRAM_ENABLED" = "true" ]; then
+        _tg_refresh_ip_cache "$_now"
+    fi
     if [ $((_now - _last_traffic_update)) -ge 60 ] && is_running; then
         _last_traffic_update=$_now
         # Deliberately not silenced: save_traffic() reports a failed lock on stderr, and
